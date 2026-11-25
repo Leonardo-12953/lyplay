@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#090b12">
+  <title>LYPlay — seus animes e filmes, do seu jeito</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="logo">LY<span>Play</span></div>
+    <nav>
+      <button class="tab active" data-tab="home">Início</button>
+      <button class="tab" data-tab="anime">Animes</button>
+      <button class="tab" data-tab="series">Séries</button>
+      <button class="tab" data-tab="movies">Filmes</button>
+      <button class="tab" data-tab="favorites">Favoritos</button>
+      <button class="tab" data-tab="explore">Explorar</button>
+    </nav>
+    <div class="searchbox"><input id="search" placeholder="Buscar título…" autocomplete="off"></div>
+    <button class="iconbtn" id="ptBtn" title="Mostrar só títulos com áudio em português">🇧🇷 PT</button>
+    <button class="iconbtn" id="mobileBtn" title="Ativar layout compacto para celular" aria-pressed="false">📱 Celular</button>
+    <button class="iconbtn" id="linksBtn" title="Meus links">🔗 Links</button>
+    <button class="iconbtn" id="reloadBtn" title="Recarregar links.txt">⟳</button>
+    <div class="profile-wrap">
+      <button class="iconbtn profile" id="profileBtn" title="Trocar de usuário">👤 Leonardo ▾</button>
+      <div class="profile-menu" id="profileMenu"></div>
+    </div>
+  </header>
+
+  <main>
+    <div id="loading">Lendo seus links e montando a biblioteca…</div>
+
+    <section id="continueSection" class="hide">
+      <h2 class="sec">Continuar assistindo</h2>
+      <div id="continue"></div>
+    </section>
+
+    <div id="exploreHelp" class="explore-help hide">
+      <b>Explore os sites que você cadastrou.</b>
+      Digite um nome acima para buscar nos servidores e na sua biblioteca. Se a busca dos sites
+      não retornar nada, abra a busca deles em outra aba, copie o link do título que quiser e
+      cole em <b>🔗 Links</b> — ele entra na biblioteca na hora.
+      <div id="siteButtons" class="site-buttons"></div>
+    </div>
+
+    <h2 class="sec">Sua biblioteca <span id="resultCount"></span></h2>
+    <div id="grid"></div>
+  </main>
+
+  <div class="overlay" id="linksModal">
+    <div class="links-panel">
+      <button class="closex" id="closeLinks">×</button>
+      <h2>Meus links</h2>
+      <div class="quick-add">
+        <label for="quickLink">Adicionar link rapidamente</label>
+        <div class="quick-row">
+          <input id="quickLink" type="text" placeholder="Cole aqui a URL do título…" autocomplete="off" spellcheck="false">
+          <button class="btn primary" id="quickAddBtn">➕ Adicionar</button>
+        </div>
+        <div id="quickAddHint" class="muted small">Cole um link <code>/detail/</code> e aperte Enter ou “Adicionar”. Ele entra no <code>links.txt</code> na hora.</div>
+      </div>
+      <hr class="links-sep">
+      <p class="muted">Edite a lista completa abaixo (um link por linha) e salve tudo de uma vez:</p>
+      <textarea id="linksText" spellcheck="false" placeholder="https://site.com/pt/detail/drama/..."></textarea>
+      <div class="links-actions">
+        <button class="btn primary" id="saveLinks">Salvar e atualizar biblioteca</button>
+        <button class="btn" id="cancelLinks">Cancelar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="overlay" id="detail">
+    <div class="detail-inner">
+      <button class="closex" id="closeDetail">×</button>
+      <div id="detailBody"></div>
+    </div>
+  </div>
+
+  <div class="overlay" id="player">
+    <div class="player-head">
+      <div class="t"><b id="playerTitle"></b><small id="playerSub"></small></div>
+      <button class="iconbtn" id="prevEp" title="Episódio anterior (P)">⏮</button>
+      <button class="iconbtn" id="nextEp" title="Próximo episódio / pular créditos (N)">⏭</button>
+      <button class="iconbtn" id="fullscreenBtn" title="Tela cheia (F)">⛶</button>
+      <select id="qualitySel" title="Qualidade" onchange="setQuality(this.value)"></select>
+      <select id="subSel" title="Legendas" onchange="setSubtitle(this.value)"></select>
+      <button class="iconbtn" id="castBtn" title="Transmitir para a TV">📺 TV</button>
+      <button class="iconbtn" id="closePlayer" title="Fechar (Esc)">✕</button>
+    </div>
+    <div class="player-body">
+      <div id="videoWrap"></div>
+      <aside class="player-side">
+        <div id="sideList"></div>
+        <div class="shortcuts">
+          <kbd>Espaço</kbd> pausar · <kbd>←</kbd><kbd>→</kbd> 10s · <kbd>N</kbd> próximo · <kbd>P</kbd> anterior<br>
+          <kbd>F</kbd> tela cheia · <kbd>Esc</kbd> fechar · use ⏭ para pular os créditos finais<br>
+          Progresso salvo no servidor: continue de onde parou em qualquer aparelho da casa.
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div class="overlay" id="castModal">
+    <div class="links-panel">
+      <button class="closex" id="closeCast">×</button>
+      <h2>📺 Transmitir para a TV</h2>
+      <p class="muted">Encontramos aparelhos na sua rede (Smart TVs,boxes com DLNA/UPnP). Escolha um para mandar o vídeo que está tocando.</p>
+      <div id="castDevices"><div class="muted">Procurando aparelhos…</div></div>
+      <div id="castOwner" class="cast-owner"></div>
+      <div class="cast-refresh">
+        <button class="btn" id="refreshCast">⟳ Procurar de novo</button>
+        <button class="btn" id="stopCast" title="Parar na TV">⏹ Parar transmissão</button>
+      </div>
+      <details class="cast-manual">
+        <summary>Não achou sua TV? Ver manual / outro aparelho</summary>
+        <input id="castManual" placeholder="http://192.168.0.10:8080/description.xml">
+        <button class="btn" id="castManualBtn">Usar este endereço</button>
+      </details>
+      <div class="lan-card">
+        <b>Acessar o LYPlay em outro aparelho</b>
+        <p class="muted">Abra este endereço no celular ou no navegador da TV (na mesma Wi-Fi):</p>
+        <div class="lan-url"><code id="lanUrl">Carregando…</code><button class="btn" id="copyLan">Copiar</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

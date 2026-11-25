@@ -1,0 +1,21 @@
+# Dados pessoais / progresso real (nunca publicar)
+state/
+state.json
+tv_cache/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Temporarios e testes
+*.tmp
+*.log
+static/__*
+static/*test*
+
+# Asset antigo que nao e usado pelo app
+seekee.jpeg
+
+# Pacotes gerados (publicados como release, nao versionados)
+*.tar.gz
+*.zip
