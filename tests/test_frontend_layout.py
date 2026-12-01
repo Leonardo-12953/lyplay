@@ -78,6 +78,14 @@ class ResponsividadeTests(unittest.TestCase):
         limites = [int(n) for n in re.findall(r"w < (\d+)", HTML)]
         self.assertEqual(limites, [720, 1024])
 
+    def test_mobile_profile_menu_ancorado_a_direita(self):
+        self.assertIn(
+            'html[data-layout="mobile"] .profile-wrap { margin-left: auto; }', CSS)
+        self.assertNotIn(
+            'html[data-layout="mobile"] .profile { margin-left: auto; }', CSS)
+        self.assertIn('html[data-layout="mobile"] .profile-menu', CSS)
+        self.assertIn('max-width: calc(100vw - 8vw)', CSS)
+
 
 if __name__ == "__main__":
     unittest.main()

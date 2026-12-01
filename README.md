@@ -314,6 +314,57 @@ completas em logs.
 > `gunicorn --workers 2` o limite teórico dos caches dobra (até ~480 MiB no total).
 > Se a VPS tiver pouca RAM, use um worker ou reduza as variáveis acima.
 
+### 2.10 Manutenção personalizada (Nginx)
+
+O Nginx serve uma página estática própria quando o Gunicorn está fora ou quando
+a manutenção é ativada manualmente. Ela não depende do Python, do banco de dados
+nem de autenticação.
+
+Arquivos:
+
+- `maintenance.html` no repositório (HTML único, CSS inline e logo em base64).
+- `/var/www/lyplay-maintenance/maintenance.html` na VPS.
+- `/etc/nginx/lyplay-maintenance-enabled` — arquivo de controle; enquanto existir,
+  o Nginx responde `503` com a página personalizada.
+
+Ativar manutenção programada:
+
+```bash
+sudo touch /etc/nginx/lyplay-maintenance-enabled
+```
+
+Desativar:
+
+```bash
+sudo rm -f /etc/nginx/lyplay-maintenance-enabled
+```
+
+Não é preciso recarregar o Nginx: a existência do arquivo é verificada por
+requisição. Somente root/sudo cria ou remove o arquivo — nenhum visitante ou
+convidado consegue alternar o estado.
+
+Procedimento seguro de atualização:
+
+```bash
+ssh lyplay-vps
+cd /home/lyplayadmin/lyplay
+
+sudo touch /etc/nginx/lyplay-maintenance-enabled
+git pull --ff-only
+[ -n "$(git diff --name-only HEAD@{1} HEAD -- requirements.txt)" ] && \
+  .venv/bin/pip install -r requirements.txt
+sudo install -m 644 maintenance.html /var/www/lyplay-maintenance/maintenance.html
+sudo systemctl restart lyplay
+sleep 2
+curl -fsS http://127.0.0.1:8000/ >/dev/null
+sudo nginx -t && sudo systemctl reload nginx
+sudo rm -f /etc/nginx/lyplay-maintenance-enabled
+```
+
+O bloco do Nginx mantém intactos HTTPS/Certbot, o redirect 80 → 443, o proxy
+reverso, os cabeçalhos `X-Forwarded-*`, `proxy_buffering off` e os timeouts de
+3600s. Erros `502`, `503` e `504` passam a usar a página personalizada.
+
 ---
 
 ## 3. Como usar

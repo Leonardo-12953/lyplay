@@ -282,7 +282,11 @@ html[data-layout="mobile"] .tab {
 html[data-layout="mobile"] .searchbox { order: 3; width: 100%; margin-left: 0; }
 html[data-layout="mobile"] .searchbox input { width: 100%; }
 html[data-layout="mobile"] .iconbtn { padding: 9px 10px; font-size: 12px; }
-html[data-layout="mobile"] .profile { margin-left: auto; }
+html[data-layout="mobile"] .profile-wrap { margin-left: auto; }
+html[data-layout="mobile"] .profile { margin-left: 0; }
+html[data-layout="mobile"] .profile-menu {
+  right: 0; left: auto; max-width: calc(100vw - 8vw);
+}
 html[data-layout="mobile"] main { padding: 18px 4vw 80px; }
 html[data-layout="mobile"] h2.sec { margin: 24px 0 12px; font-size: 18px; }
 html[data-layout="mobile"] #grid {
