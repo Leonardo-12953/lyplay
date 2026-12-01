@@ -1,173 +1,426 @@
 # LYPlay
 
-**Versão v1.0.1**
+**Versão v1.1.0 — edição privada (hospedagem em VPS)**
 
-App web local para assistir animes, séries e filmes **sem anúncio**, usando os sites do
-`links.txt` como origem dos links de vídeo. O progresso (episódio + minuto exato) fica salvo
-no **servidor**, então todos os aparelhos da casa veem a mesma continuidade.
+App web para assistir animes, séries e filmes **sem anúncio**, usando os sites do
+`links.txt` como origem dos vídeos. O player continua sendo HLS direto no navegador;
+**não há DLNA/UPnP e o FFmpeg não é necessário**.
 
-## Instalação
+Diferente da versão local antiga, esta edição exige login: identidade vem somente da
+sessão (cookie HttpOnly), com perfis **administrador** e **convidado**. Progresso,
+favoritos e preferências ficam no servidor, separados por conta.
 
-### Pelo pacote (Release)
+---
 
-Baixe `lyplay-v1.0.1.tar.gz` (ou `.zip`) na aba **Releases**, extraia e rode:
+## 1. Instalação local (computador)
 
-```bash
-tar -xzf lyplay-v1.0.1.tar.gz
-cd lyplay-v1.0.1
-./install.sh
-```
-
-O instalador coloca o app em `~/.local/share/lyplay`, cria o serviço do usuário, o atalho
-**LYPlay** no menu e já inicia tudo. Seus links, perfis/progresso e cache da TV são
-**preservados** — pode rodar de novo para atualizar sem perder nada.
-
-### Pelo código-fonte
+Sem dependências externas — apenas Python 3:
 
 ```bash
-git clone https://github.com/Leonardo-12953/lyplay.git
-cd lyplay
-./install.sh
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python3 server.py                  # ou ./start.sh
 ```
 
-Se quiser instalar no próprio diretório onde já está o projeto (sem copiar para outro lugar):
+Abra **http://localhost:8000**. Se a porta estiver ocupada, o servidor tenta 8001, 8002…
+
+Por padrão o servidor escuta apenas em **127.0.0.1** (este computador). Para abrir
+na rede local, TV ou celular, use o bind explícito e restrinja a porta 8000 ao
+firewall — nunca encaminhe essa porta no roteador:
 
 ```bash
-./install_autostart.sh
+LYPLAY_BIND=0.0.0.0 python3 server.py
 ```
 
-Depois é só abrir:
+O startup imprime um aviso claro sempre que o bind não for loopback.
 
-**http://localhost:8000**
-
-Para rodar manualmente sem serviço:
+Se você já tem um `links.txt` com seu catálogo, ele **nunca é sobrescrito** pela
+instalação. Para importar um catálogo de outro caminho:
 
 ```bash
-python3 server.py     # ou ./start.sh
+python3 server.py migrate-links --from /caminho/privado/links.txt
 ```
 
-Se a porta 8000 estiver ocupada, o servidor escolhe 8001, 8002... e mostra no terminal.
+O comando só copia quando ainda não existe links no destino, faz backup antes e
+não imprime o conteúdo dos links.
 
-Para controlar o serviço:
+### Conta administrativa inicial
+
+O pacote **não contém** `links.txt`, `users.json` nem senhas. Antes do primeiro login,
+crie o administrador `leonardo` com senha interativa (nunca digitada no código):
 
 ```bash
-systemctl --user status lyplay.service
-systemctl --user stop lyplay.service
-systemctl --user start lyplay.service
-systemctl --user disable lyplay.service   # remove do boot
+python3 server.py setup-admin
+# confirma a senha duas vezes (mínimo de 10 caracteres)
 ```
 
-Para gerar um pacote novo depois de alterar o código: `./package.sh`.
+Se precisar redefinir depois:
 
-## Adicionando links
-
-Você tem **três formas**:
-
-1. **Mais fácil:** clique em **🔗 Links**, cole a URL no campo **“Adicionar link rapidamente”** e
-   aperte **Enter** (ou **➕ Adicionar**). O link entra no `links.txt`, a biblioteca atualiza na hora
-   e o campo já limpa para você colar o próximo. Serve para um ou vários links de uma vez.
-2. Ainda no modal **🔗 Links**, edite a lista completa no caixa abaixo e clique em
-   **“Salvar e atualizar biblioteca”**.
-3. Edite o arquivo `links.txt` (um link `/detail/` por linha) e clique em **⟳** no app.
-
-Os links ficam salvos e são carregados automaticamente a cada reinício.
-
-## Abas
-
-- **Início**: tudo.
-- **Animes**: títulos marcados como "Animação" pelos sites.
-- **Séries**: dramas e séries (Beauty in Black, Meu Demônio Favorito etc.).
-- **Filmes**, **Favoritos** e **Explorar**.
-- Botão **🇧🇷 PT** no topo: filtra só os títulos com **áudio dublado em português**
-  (o campo de idiomas do site mistura áudio e legenda, então o filtro usa o nome original
-  `[Português Dublado]` / a variante `Áudio PT`). A preferência fica salva no aparelho.
-- Botão **📱 Celular** ao lado do PT: liga o **modo compacto** manualmente. As abas passam
-  para duas linhas, a busca ocupa a largura toda e o player/modal ficam mais enxutos.
-  Ele **não é automático nem salvo**: o PC e a TV continuam com o layout de sempre e,
-  ao recarregar a página, o modo volta a desligado (basta clicar de novo no celular).
-
-## Usuários: Leonardo, Yasmin e Casal
-
-Não tem login nem senha: no topo do app tem o botão **👤 Leonardo ▾**. Clique para trocar
-para **Yasmin** ou **Casal** (o perfil usado quando vocês assistem juntos). Cada aba do
-navegador guarda seu próprio usuário (`sessionStorage`), então dá para abrir três abas —
-uma com cada perfil — no mesmo PC sem misturar nada. Usuários novos herdam o último
-escolhido (`localStorage`).
-
-Cada usuário tem seu próprio arquivo no servidor:
-
-```text
-state/leonardo.json
-state/yasmin.json
-state/casal.json
+```bash
+python3 server.py reset-password leonardo
 ```
 
-Lá ficam o progresso, o histórico de episódios assistidos, os favoritos e as preferências
-(qualidade, legenda, próximo automático). Então "Continuar assistindo" e os favoritos são
-**por pessoa**, mas continuam sincronizados entre PC, celular e TV do mesmo usuário.
-O antigo `state.json` foi migrado para o Leonardo e fica guardado como backup.
+Os convidados são criados depois no painel **⚙ Administração** (somente admin).
 
-Já a biblioteca, os links, as capas e o cache de vídeo (`tv_cache/`) são **compartilhados**:
-um episódio convertido pelo Leonardo serve para a Yasmin na hora, sem duplicar arquivo.
+> O Installer antigo (`./install.sh`) continua funcionando, mas agora copia só o código.
+> Ele preserva `links.txt`, `users.json`, `sessions.json` e `state/` já existentes.
 
-As capas passam por `/image` (proxy local) porque os sites bloqueiam imagens carregadas
-diretamente de outro domínio.
+---
 
-## Explorar
+## 2. Hospedagem privada em VPS
 
-A aba **Explorar** busca um título nos sites cadastrados e na sua biblioteca. Os resultados
-podem ser adicionados com um clique. Cada site também tem um botão para abrir a busca dele
-em outra aba — se encontrar algo lá, copie a URL do título e cole em **🔗 Links**.
+### 2.1 Dependências
 
-> Nota: a busca interna desses sites estar vazia no momento (o backend deles parece
-> desativado). Por isso o app combina busca local + tentativa nos sites + importação de
-> qualquer link colado. As temporadas e versões de áudio encontradas nas páginas dos seus
-> links são adicionadas automaticamente à biblioteca.
+```bash
+sudo apt update
+sudo apt install python3 python3-venv nginx
+python3 -m venv /opt/lyplay/venv
+/opt/lyplay/venv/bin/pip install -r /opt/lyplay/requirements.txt
+```
 
-## Transmitir para a TV / assistir no celular
+O `requirements.txt` só adiciona **Gunicorn**; todo o resto é biblioteca padrão.
 
-Dentro do player, clique em **📺 TV**:
+### 2.2 Diretório de dados
 
-- O app procura aparelhos **DLNA/UPnP** (Smart TVs, boxes, Chromecast com DLNA) na mesma rede
-  e manda o vídeo que está tocando. Use **⏹ Parar transmissão** para devolver o controle.
-- As TVs em geral **não tocam HLS** (formato dos sites da lista). Antes de transmitir, o servidor
-  converte o episódio para **MP4 720p** com `ffmpeg` (sem perder qualidade) e mostra o progresso
-  no modal. O arquivo fica em cache em `tv_cache/` (limite de 5 GB, os mais antigos são apagados),
-  então episódios já preparados transmitem na hora. Se a TV estiver tocando com o mesmo usuário,
-  a transmissão nova para a atual automaticamente (algumas TVs recusam trocar de vídeo durante
-  a reprodução).
-- **A TV tem dono:** a sessão fica ligada ao usuário que transmitiu. Se a Yasmin tentar usar uma
-  TV que está com o Leonardo, aparece **“A TV está com Leonardo. Assumir?”**. O modal também mostra
-  quem está no controle. **⏹ Parar transmissão** só funciona para o dono da sessão.
-- **Próximo episódio automático na TV:** com a opção **“Próximo automático”** ligada (padrão),
-  o servidor acompanha a TV e, quando o episódio termina, prepara e manda o próximo sozinho —
-  inclusive trocando de temporada. O episódio anterior é marcado como assistido no progresso
-  **desse usuário**. Se você parar no meio, a sequência é cancelada (não avança sem você querer).
-  Use **⏹ Parar transmissão** para encerrar a sessão; filmes não entram nessa fila.
-- Não encontrou nada? Marque **“Não achou sua TV? Ver manual”** e cole o endereço
-  `http://.../description.xml` do aparelho.
-- **Plano B (sempre funciona):** no mesmo modal aparece o endereço da sua máquina na rede,
-  tipo `http://192.168.0.109:8000`. Abra isso no navegador do celular ou da TV (mesma Wi-Fi)
-  e use o LYPlay normalmente. O botão **Copiar** facilita.
+Tudo que é privado fica fora do código, em `/var/lib/lyplay` (configurável):
 
-> DLNA funciona bem para vídeo, mas HLS (`.m3u8`) depende do suporte da TV — algumas só tocam
-> o formato `video/mp4`. Se a TV não tocar, use o endereço do navegador (Plano B), que sempre
-> funciona porque o player roda no aparelho.
+```bash
+sudo mkdir -p /var/lib/lyplay/state
+sudo chown -R lyplay:lyplay /var/lib/lyplay
+sudo chmod 700 /var/lib/lyplay
+```
 
-## Recursos
+Conteúdo:
 
-- Player HLS sem anúncio, com qualidade (720p/540p/360p), legendas (português primeiro) e próximo episódio automático (no navegador e também na TV via DLNA).
-- Botões **⏮ / ⏭** no topo do player para ir ao episódio anterior ou pular os créditos finais
-  (o ⏭ marca o episódio atual como assistido). Funcionam também entre temporadas.
-- Botão flutuante **⏭ Próximo** sobre o vídeo: aparece automaticamente quando faltam **60 segundos**
-  e mostra a contagem regressiva. Continua visível em tela cheia (**⛶** / tecla **F**).
-- **Continuar assistindo**: retoma do segundo exato em **qualquer aparelho da casa**, com barra de progresso nos cards,
-  separado por usuário. Episódios já concluídos saem dessa lista (mas continuam marcados como assistidos na grade).
-- A lista de episódios rola dentro do próprio painel: o vídeo e o cabeçalho ficam fixos na tela
-  enquanto você procura um episódio, inclusive no celular.
-- Favoritos e preferências (qualidade, legenda, próximo automático) salvos no servidor, por usuário.
-- Capas dos títulos via proxy local (sem erro de hotlink).
-- Atalhos: Espaço (pausar), ←/→ (10s), **N** (próximo), **P** (anterior), F (tela cheia), Esc (fechar).
-- Proxy local que renova os tokens dos segmentos quando expiram.
+| Arquivo | Finalidade |
+| --- | --- |
+| `links.txt` | Lista compartilhada de URLs `/detail/` |
+| `users.json` | Contas, hashes scrypt, bloqueios |
+| `sessions.json` | Sessões ativas e tokens CSRF |
+| `state/<usuario>.json` | Progresso, favoritos e preferências por conta |
+| `state.json` | Estado legado (migrado uma vez para `leonardo`) |
+| `backups/` | Cópias de segurança criadas antes da migração do catálogo |
+| `import/` | (opcional) cópia temporária do `links.txt` a ser importado |
 
-Sem banco de dados externo, sem login, sem anúncio: tudo roda na sua máquina.
+Crie o admin **no servidor**, com a mesma CLI interativa:
+
+```bash
+cd /opt/lyplay
+sudo -u lyplay env LYPLAY_DATA_DIR=/var/lib/lyplay /opt/lyplay/venv/bin/python server.py setup-admin
+```
+
+Depois coloque os links iniciais em `/var/lib/lyplay/links.txt` (um por linha)
+ou adicione pelo painel do administrador.
+
+### 2.3 Variáveis de ambiente
+
+Copie `.env.example` e ajuste. **Não versionar o `.env`** — ele pode conter apenas
+configuração, mas mesmo assim deve ficar fora do Git.
+
+Variáveis principais:
+
+| Variável | Uso recomendado em VPS |
+| --- | --- |
+| `LYPLAY_DATA_DIR` | `/var/lib/lyplay` |
+| `LYPLAY_BIND` | `127.0.0.1` (padrão seguro; Nginx na frente). Use `0.0.0.0` só para LAN/TV com firewall |
+| `PORT` | `8000` |
+| `LYPLAY_COOKIE_SECURE` | `auto` (usa o esquema do WSGI, definido pelo proxy) ou `1` |
+| `LYPLAY_TRUSTED_PROXIES` | `127.0.0.1,::1` — IPs cujo `X-Forwarded-For` é aceito |
+| `LYPLAY_ALLOWED_ORIGINS` | `https://lyplay.seu-dominio.com` |
+| `LYPLAY_SESSION_TTL` | `86400` (24 h) |
+| `LYPLAY_SCRYPT_N` | `16384` (padrão; aumente se o VPS tiver memória) |
+| `LYPLAY_SCRYPT_MAXMEM` | `67108864` (64 MB; acompanhe um `N` maior) |
+| `LYPLAY_ALLOW_HTTP` | `0` (somente HTTPS nos sites de origem) |
+| `LYPLAY_ALLOWED_HOSTS` | hosts extras permitidos no proxy de mídia |
+| `LYPLAY_ALLOW_PRIVATE_HOSTS` | `0` (bloqueia SSRF/metadados) |
+| `LYPLAY_LINKS_SOURCE` | origem alternativa para `migrate-links` (equivale a `--from`) |
+| `LYPLAY_BACKUP_DIR` | onde guardar backups pré-migração (padrão: `<dados>/backups`) |
+| `LYPLAY_CACHE_METADATA_BYTES` | orçamento de metadados/páginas (padrão `33554432`, 32 MiB) |
+| `LYPLAY_CACHE_MEDIA_BYTES` | orçamento de mídia/HLS (padrão `134217728`, 128 MiB) |
+| `LYPLAY_CACHE_IMAGES_BYTES` | orçamento de imagens (padrão `67108864`, 64 MiB) |
+| `LYPLAY_CACHE_PLAYLISTS_BYTES` | orçamento de playlists (padrão `16777216`, 16 MiB) |
+
+### 2.4 Gunicorn (WSGI)
+
+O adaptador `wsgi.py` reaproveita o servidor existente; não foi necessário reescrever
+o player nem o proxy HLS.
+
+```bash
+cd /opt/lyplay
+LYPLAY_DATA_DIR=/var/lib/lyplay \
+LYPLAY_TRUSTED_PROXIES=127.0.0.1,::1 \
+/opt/lyplay/venv/bin/gunicorn --workers 2 --threads 8 \
+  --bind 127.0.0.1:8000 --forwarded-allow-ips=127.0.0.1 \
+  --access-logfile /var/log/lyplay/access.log \
+  --error-logfile /var/log/lyplay/error.log wsgi:application
+```
+
+`--forwarded-allow-ips` faz o Gunicorn aceitar `X-Forwarded-Proto` **somente** do Nginx.
+Sem isso, o cliente consegue forjar `https` e enganar a lógica do cookie `Secure`.
+`LYPLAY_TRUSTED_PROXIES` controla de quais IPs o `X-Forwarded-For` é aceito para
+rate limit; os demais valores são ignorados.
+
+Sessões em disco + `flock` permitem mais de um worker sem perder escritas.
+
+### 2.5 systemd
+
+`/etc/systemd/system/lyplay.service`:
+
+```ini
+[Unit]
+Description=LYPlay - player privado
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lyplay
+Group=lyplay
+WorkingDirectory=/opt/lyplay
+Environment=LYPLAY_DATA_DIR=/var/lib/lyplay
+Environment=LYPLAY_BIND=127.0.0.1
+Environment=LYPLAY_TRUSTED_PROXIES=127.0.0.1,::1
+Environment=LYPLAY_COOKIE_SECURE=auto
+Environment=LYPLAY_ALLOWED_ORIGINS=https://lyplay.seu-dominio.com
+ExecStart=/opt/lyplay/venv/bin/gunicorn --workers 2 --threads 8 --bind 127.0.0.1:8000 --forwarded-allow-ips=127.0.0.1 wsgi:application
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/lyplay /var/log/lyplay
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now lyplay
+sudo journalctl -u lyplay -f
+```
+
+### 2.6 Nginx + HTTPS
+
+```nginx
+server {
+    listen 80;
+    server_name lyplay.seu-dominio.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name lyplay.seu-dominio.com;
+
+    ssl_certificate     /etc/letsencrypt/live/lyplay.seu-dominio.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/lyplay.seu-dominio.com/privkey.pem;
+
+    client_max_body_size 2m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_http_version 1.1;
+        proxy_read_timeout 300s;   # segmentos HLS podem demorar
+    }
+}
+```
+
+Use Certbot para o certificado. O `Host` enviado ao Gunicorn deve ser o mesmo domínio
+permitido em `LYPLAY_ALLOWED_ORIGINS`.
+
+### 2.7 Migração segura do catálogo (links.txt)
+
+O `links.txt` atual do computador **não entra no pacote nem no Git**. Na primeira
+implantação, coloque uma cópia em local legível pelo usuário do serviço e rode a
+migração **antes** de iniciar o Gunicorn:
+
+```bash
+sudo install -d -o lyplay -g lyplay -m 700 /var/lib/lyplay/import
+sudo install -o lyplay -g lyplay -m 600 /caminho/privado/links.txt /var/lib/lyplay/import/links.txt
+sudo -u lyplay env LYPLAY_DATA_DIR=/var/lib/lyplay \
+  /opt/lyplay/venv/bin/python /opt/lyplay/server.py \
+  migrate-links --from /var/lib/lyplay/import/links.txt
+```
+
+Regras garantidas pelo comando:
+
+- **nunca sobrescreve** `/var/lib/lyplay/links.txt` se ele já existir;
+- **nunca cria** arquivo vazio — se a origem não existir, falha sem alterar nada;
+- gera backup da origem em `/var/lib/lyplay/backups/` antes de copiar;
+- copia **byte a byte**: sem deduplicar, reordenar, normalizar quebras de linha
+  ou alterar qualquer link;
+- verifica a integridade da cópia antes de concluir;
+- não imprime o conteúdo dos links (apenas contagem de entradas e caminhos).
+
+Também é possível definir `LYPLAY_LINKS_SOURCE` no ambiente em vez de `--from`.
+Se o destino já existir, o comando apenas informa que nada foi alterado — para
+substituir o catálogo, faça isso manualmente, com backup e autorização.
+
+### 2.8 Firewall recomendado (VPS)
+
+O LYPlay **não altera o firewall**. As regras abaixo são apenas documentação para
+uma VPS; aplique-as conscientemente quando a implantação estiver pronta:
+
+```bash
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow 22/tcp        # SSH (ajuste a porta se necessário)
+sudo ufw allow 80/tcp        # redirecionamento HTTP -> HTTPS
+sudo ufw allow 443/tcp       # Nginx/HTTPS
+sudo ufw enable
+```
+
+Com Nginx na frente, mantenha `LYPLAY_BIND=127.0.0.1` e o Gunicorn em
+`--bind 127.0.0.1:8000`. A porta 8000 fica fechada para a rede pelo `deny incoming`
+padrão; não é necessário criar uma regra de `allow` para ela.
+
+Para acesso de TV/celular na **mesma LAN**, abra a 8000 somente para a sub-rede
+local (sem criar uma regra global de `deny` que poderia conflitar com esta):
+
+```bash
+sudo ufw allow from 192.168.0.0/16 to any port 8000 proto tcp
+```
+
+Nunca faça port-forward da 8000 no roteador. O acesso remoto deve passar pelo
+Nginx com HTTPS, e não diretamente pelo servidor Python.
+
+### 2.9 Caches com orçamento de memória
+
+O `server.py` mantém caches separados por finalidade. Cada um tem um teto
+aproximado em bytes, política LRU e TTL por entrada:
+
+| Cache | Conteúdo | Padrão |
+| --- | --- | ---: |
+| Metadados | páginas, busca, episódios e detalhes | 32 MiB |
+| Mídia | segmentos `.ts`, `.mp4` e respostas HLS | 128 MiB |
+| Imagens | capas e pôsteres | 64 MiB |
+| Playlists | mapa segmento → playlist (renovação de token `hdntl`) | 16 MiB |
+
+A contabilização é uma **estimativa consistente**, não a memória real do processo:
+bytes/strings usam o conteúdo, estruturas simples são somadas até a profundidade 4
+e cada entrada tem um overhead fixo. Entradas maiores que metade do orçamento do
+cache são servidas, mas não ficam armazenadas.
+
+Ajuste os valores no systemd/ambiente conforme a RAM da VPS. Valores inválidos ou
+menores que 1 KiB voltam ao padrão. Reduzir o orçamento não quebra a reprodução:
+o dado é buscado de novo na origem, e o cache nunca guarda credenciais nem URLs
+completas em logs.
+
+> **Atenção:** os orçamentos valem **por processo**. Com
+> `gunicorn --workers 2` o limite teórico dos caches dobra (até ~480 MiB no total).
+> Se a VPS tiver pouca RAM, use um worker ou reduza as variáveis acima.
+
+---
+
+## 3. Como usar
+
+### Administrador
+
+- Criar contas, bloquear/desbloquear, redefinir senha, mudar papel e ver status em **⚙ Administração**.
+- Editar a lista completa em **🔗 Links** (campo “Salvar e atualizar biblioteca”).
+- Ver URLs brutas apenas no editor administrativo e via `GET /api/links`.
+- Trocar própria senha em **👤 → 🔑 Trocar senha** (isso encerra todas as sessões, inclusive a atual).
+
+### Convidado
+
+- Login, busca, Explorar, favoritos, histórico/progresso e preferências.
+- Adicionar links um a um em **🔗 Links → Adicionar link rapidamente** (append; deduplicado).
+- **Não** vê o editor completo, não lê URLs brutas e não acessa administração.
+- Não pode editar/substituir `links.txt` nem alterar outras contas.
+
+### Abas e player
+
+- **Início**, **Animes**, **Séries**, **Filmes**, **Favoritos**, **Explorar**.
+- **🇧🇷 PT** filtra áudio dublado em português; preferência salva no aparelho.
+- **📱 Celular / 🖥 Desktop** alterna o layout e salva a escolha neste navegador.
+- Player HLS com qualidades, legendas, ⏮/⏭, próximo automático, tela cheia e atalhos
+  (Espaço, ←/→, N, P, F, Esc).
+- “Continuar assistindo” sincroniza o minuto exato entre aparelhos da mesma conta.
+
+### Layout e dispositivos
+
+Na primeira visita, o LYPlay escolhe o layout pela largura da área de visualização:
+**celular** (< 720 px), **tablet** (720–1023 px) ou **desktop** (≥ 1024 px), sem
+User-Agent e sem exigir escolha manual. Ao usar o botão 📱/🖥, a preferência é
+guardada somente no navegador (`localStorage`, chave `lyplay:layout`) e passa a
+valer mais que a detecção automática: sobrevive a recarregar, fechar o navegador,
+logout/login e mudanças de orientação. Limpar os dados do navegador volta ao modo
+automático. Nada disso é enviado ao servidor nem misturado com a conta.
+
+---
+
+## 4. Segurança
+
+- **401/403 no backend**: nenhuma rota `/api/` confia em `?user=` ou `X-LYPlay-User`.
+- **Sessão**: cookie `HttpOnly`, `SameSite=Strict`, `Secure` quando HTTPS; CSRF em todas
+  as escritas; logout e troca de senha invalidam sessões.
+- **Senhas**: scrypt (memory-hard, via stdlib), nunca em texto puro nem no Git.
+- **Anti-enumeração/bloqueio**: mensagem única para usuário inexistente/senha errada,
+  hash fictício, limites por IP e bloqueio temporário após falhas.
+- **SSRF**: allowlist de hosts dos links + hosts aprendidos nas páginas; bloqueio de
+  loopback, privados, link-local, metadados, redirecionamentos e portas fora 80/443.
+- **XSS/path traversal**: escape no frontend e validação de caminho estático no backend.
+- **Rate limit** em login, API, estado, reload, mídia e imagens.
+- **CORS removido**: somente SameSite/origem permitida.
+- **Bind**: padrão `127.0.0.1`; `LYPLAY_BIND=0.0.0.0` exige configuração explícita
+  e firewall. O startup avisa quando o servidor não está restrito ao loopback.
+- **Conexões**: timeout ocioso de 60 s, backlog de 128 conexões e threads daemon,
+  reduzindo acúmulo de conexões penduradas (slowloris) e recusas em rajada.
+
+---
+
+## 5. Backup e restore
+
+```bash
+# backup (pare o servico ou use flock; o app ja escreve de forma atomica)
+sudo tar -czf /root/lyplay-$(date +%F).tar.gz \
+  -C /var/lib/lyplay links.txt users.json sessions.json state state.json \
+  backups import 2>/dev/null || true
+
+# restore
+sudo systemctl stop lyplay
+sudo tar -xzf /root/lyplay-AAAA-MM-DD.tar.gz -C /var/lib/lyplay
+sudo chown -R lyplay:lyplay /var/lib/lyplay
+sudo systemctl start lyplay
+```
+
+Guarde o backup em local seguro: ele contém contas e histórico.
+
+---
+
+## 6. Testes
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m py_compile server.py auth.py bytecache.py netguard.py storage.py diagnostics.py wsgi.py
+```
+
+Os testes usam um diretório temporário e não fazem requisições externas. Eles
+também cobrem a migração do catálogo: cópia integral, backup prévio e recusa em
+sobrescrever um `links.txt` existente.
+
+---
+
+## 7. Remoção do DLNA
+
+Foram removidos: rotas SSDP/SOAP, `/tv/`, `/api/network`, `/api/devices`, `tv_worker`,
+botão/modal no player, CSS, docs e referências no instalador. O FFmpeg não era usado por
+outra função e não é mais necessário. O diretório legado `tv_cache/` foi preservado no
+disco, mas não é usado — apague-o somente se quiser.
+
+---
+
+## 8. Estado legado
+
+`state.json` e `state/leonardo.json`, `state/yasmin.json`, `state/casal.json` foram
+preservados. O progresso antigo de `state.json` é migrado uma única vez para a conta
+`leonardo`. Yasmin e Casal **não** são recriadas automaticamente: crie convidados pelo
+painel admin e importe/adequa o estado se quiser.
+
+`links.txt` foi removido do Git e dos pacotes, mas o histórico existente não foi reescrito.
+A migração para a VPS usa **sempre o arquivo local atual** (`--from`), nunca a
+versão antiga do Git; nada é buscado do repositório.

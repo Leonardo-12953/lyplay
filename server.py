@@ -1,78 +1,174 @@
 #!/usr/bin/env python3
-"""LYPlay - servidor local: faz proxy dos sites de links.txt e serve o app web.
+"""LYPlay: proxy dos sites de links.txt + app web, com login e permissoes.
 
-Sem dependencias externas. Uso: python3 server.py
+Sem dependencias externas para uso local: python3 server.py
+Para producao: gunicorn --workers 2 --threads 8 --bind 127.0.0.1:8000 wsgi:application
 """
-import gzip
-import hashlib
-import io
+import ipaddress
 import json
 import mimetypes
 import os
 import re
-import socket
-import subprocess
+import shutil
 import sys
-import threading
 import time
-from xml.sax.saxutils import escape as xml_escape
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
-import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import auth
+import bytecache
+import diagnostics
+import netguard
+import storage
+
 BASE = Path(__file__).resolve().parent
 STATIC = BASE / "static"
-LINKS_FILE = BASE / "links.txt"
-STATE_FILE = BASE / "state.json"   # legado: migrado para state/leonardo.json
-STATE_DIR = BASE / "state"         # um arquivo por usuario (progresso/favoritos/prefs)
+DATA_DIR = storage.set_data_dir(os.environ.get("LYPLAY_DATA_DIR"))
+LINKS_FILE = DATA_DIR / "links.txt"
+STATE_FILE = DATA_DIR / "state.json"   # legado: migrado para state/leonardo.json
+STATE_DIR = DATA_DIR / "state"         # um arquivo por usuario (progresso/favoritos/prefs)
 STATE_DIR.mkdir(exist_ok=True)
-USERS = {"leonardo": "Leonardo", "yasmin": "Yasmin", "casal": "Casal"}
-DEFAULT_USER = "leonardo"
-TV_CACHE = BASE / "tv_cache"       # episodios convertidos para MP4 (formato aceito por TVs)
-TV_CACHE.mkdir(exist_ok=True)
-TV_CACHE_LIMIT = 5 * 1024 ** 3     # no maximo ~5 GB de episodios em cache
+DEFAULT_USER = "leonardo"              # somente para migrar o estado legado
+DEFAULT_BIND = "127.0.0.1"
+IDLE_TIMEOUT = 60                      # segundos sem request antes de fechar a conexao
+REQUEST_QUEUE_SIZE = 128               # conexoes pendentes no backlog do socket
+
+
+def resolve_bind(value=None):
+    """Resolve o bind: loopback por padrao; 0.0.0.0 so quando explicito."""
+    if value is None:
+        value = os.environ.get("LYPLAY_BIND", DEFAULT_BIND)
+    value = str(value or "").strip()
+    return value or DEFAULT_BIND
+
+
+def bind_is_loopback(value):
+    """True para 127.0.0.0/8, ::1 e localhost; False para 0.0.0.0/:: e outros."""
+    value = str(value or "").strip().lower()
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def bind_warning(value=None):
+    """Mensagem de aviso quando o servidor nao esta restrito ao loopback."""
+    resolved = resolve_bind(value)
+    if bind_is_loopback(resolved):
+        return None
+    return ("AVISO: LYPlay esta escutando em %s (fora do loopback). "
+            "Use 127.0.0.1 atras de Nginx ou limite a porta no firewall." % resolved)
+
+
+BIND = resolve_bind()
 # User-Agent simples: UAs completos de Chrome sao bloqueados pelo Cloudflare destes sites.
 UA = "Mozilla/5.0"
 
-_cache = {}          # chave -> (timestamp, valor)
-_meta_cache = {}     # host+param -> (timestamp, dados)
+if DATA_DIR.resolve() == STATIC or STATIC in DATA_DIR.resolve().parents:
+    raise SystemExit("LYPLAY_DATA_DIR nao pode ficar dentro de static/")
+
+auth.configure(DATA_DIR)
+netguard.configure()
+
+# Somente estes tipos podem sair do proxy de midia para o navegador.
+MEDIA_TYPES = {
+    "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/mpegurl",
+    "video/mp2t", "video/mp4", "video/webm", "text/vtt", "application/x-subrip",
+    "application/octet-stream",
+}
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif", "image/gif"}
+
+ByteBudgetCache = bytecache.ByteBudgetCache
+
+# Orcamentos iniciais (bytes). Valores invalidos ou abaixo de 1 KiB usam o padrao.
+CACHE_META_MAX_BYTES = bytecache.env_bytes(
+    "LYPLAY_CACHE_METADATA_BYTES", 32 * 1024 * 1024)
+CACHE_MEDIA_MAX_BYTES = bytecache.env_bytes(
+    "LYPLAY_CACHE_MEDIA_BYTES", 128 * 1024 * 1024)
+CACHE_IMAGE_MAX_BYTES = bytecache.env_bytes(
+    "LYPLAY_CACHE_IMAGES_BYTES", 64 * 1024 * 1024)
+CACHE_PLAYLIST_MAX_BYTES = bytecache.env_bytes(
+    "LYPLAY_CACHE_PLAYLISTS_BYTES", 16 * 1024 * 1024)
+# Compatibilidade com o nome usado nos testes de contrato da Etapa 0.
+CACHE_MAX_BYTES = CACHE_META_MAX_BYTES
+
+MEDIA_TTL = 3 * 60
+IMAGE_TTL = 24 * 3600
+PLAYLIST_TTL = 6 * 3600
+
+# Metadados/paginas ficam separados da midia para que um filme grande nao
+# expulse o catalogo (e vice-versa). O cache de playlists guarda apenas o mapa
+# segmento -> playlist usado para renovar tokens hdntl; o texto do m3u8 ja e
+# servido pelo cache de midia e nao precisa ser duplicado.
+_cache = bytecache.ByteBudgetCache(CACHE_META_MAX_BYTES, name="metadados")
+_media_cache = bytecache.ByteBudgetCache(CACHE_MEDIA_MAX_BYTES, name="midia")
+_rewritten = bytecache.ByteBudgetCache(
+    CACHE_PLAYLIST_MAX_BYTES, name="playlists")
+_image_cache = bytecache.ByteBudgetCache(CACHE_IMAGE_MAX_BYTES, name="imagens")
+
 _link_mtime = 0
 _links_cache = []
+_started = time.time()
+
+# Diagnostico somente-leitura: prazo/entradas por cache, sem expor conteudo.
+diagnostics.register_cache("server._cache", _cache)
+diagnostics.register_cache("server._media_cache", _media_cache)
+diagnostics.register_cache("server._rewritten", _rewritten)
+diagnostics.register_cache("server._image_cache", _image_cache)
+
+
+def redact(text) -> str:
+    """Nunca escrever URLs dos links, tokens de m3u8 ou CSRF nos logs."""
+    s = str(text)
+    s = re.sub(r'https?://[^\s<>"\')\]]+', '[link-redacted]', s)
+    s = re.sub(r'(?i)([?&](?:url|csrf|token)[^=]*=)[^&\s]+', r'\1[redacted]', s)
+    s = re.sub(r'(?i)(hdntl=)[^&\s]+', r'\1[redacted]', s)
+    return s[:500]
+
+
+def client_ip(handler) -> str:
+    return (getattr(handler, "client_ip", None)
+            or (handler.client_address[0] if getattr(handler, "client_address", None) else "local"))
+
+
+def _headers():
+    return {"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"}
 
 
 def get(url, timeout=25, headers=None):
-    h = {"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8"}
+    h = _headers()
     if headers:
         h.update(headers)
-    req = urllib.request.Request(url, headers=h)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = r.read()
-        enc = r.headers.get("Content-Encoding", "")
-        try:
-            if enc == "gzip":
-                data = gzip.decompress(data)
-            elif enc == "deflate":
-                data = zlib.decompress(data, -zlib.MAX_WBITS)
-        except Exception:
-            pass
-        return data, r.headers
+    data, _, _ = netguard.get(url, timeout=timeout, headers=h, purpose="asset")
+    return data, {}  # cabecalhos nao sao mais necessarios fora dos proxies
+
+
+def get_source(url, timeout=25, headers=None):
+    h = _headers()
+    if headers:
+        h.update(headers)
+    return netguard.get(url, timeout=timeout, headers=h, purpose="source")[0:2]
 
 
 def cached(key, ttl, fn):
-    now = time.time()
-    item = _cache.get(key)
-    if item and now - item[0] < ttl:
-        return item[1]
+    """Serve do cache por TTL; se o refetch falhar, usa a entrada vencida."""
+    cache = _media_cache if str(key).startswith("media:") else _cache
+    found, fresh, old = cache.lookup(key)
+    if found and fresh:
+        return old
     try:
         val = fn()
-        _cache[key] = (now, val)
+        cache.set(key, val, ttl)
         return val
     except Exception:
-        if item:
-            return item[1]
+        if found:
+            return old
         raise
 
 
@@ -91,23 +187,78 @@ def links_text():
         return ""
 
 
-def write_links(text):
-    urls = extract_urls(text)
+def normalize_links(urls):
+    """Valida destinos e remove duplicidades, mantendo a ordem original."""
+    out = []
+    for raw in urls or []:
+        url = str(raw or "").strip()
+        if "/detail/" not in url:
+            raise ValueError("Link invalido (precisa conter /detail/)")
+        try:
+            parsed = netguard.validate_url(url, "source", resolve=False)
+        except ValueError as e:
+            raise ValueError("Link bloqueado: " + str(e)) from e
+        url = netguard.url_string(parsed)
+        if url not in out:
+            out.append(url)
+            netguard.add_source_host(parsed.hostname)
+    return out
+
+
+def _hosts_from_links(urls):
+    """Converte URLs da lista em hosts para a allowlist anti-SSRF."""
+    return [urllib.parse.urlsplit(u).hostname or "" for u in urls]
+
+
+def sync_source_hosts():
+    netguard.set_source_hosts(_hosts_from_links(read_links()))
+
+
+def _refresh_links_cache(text=None):
+    global _link_mtime, _links_cache
+    _links_cache = extract_urls(text if text is not None else links_text())
+    try:
+        _link_mtime = LINKS_FILE.stat().st_mtime
+    except OSError:
+        _link_mtime = 0
+    _cache.clear()
+    _media_cache.clear()
+    sync_source_hosts()
+    return list(_links_cache)
+
+
+def append_links(urls):
+    """Append atomico: dois usuarios simultaneos nao se sobrescrevem."""
+    if len(urls or []) > 50:
+        raise ValueError("Maximo de 50 links por vez")
+    with storage.file_lock():
+        new = normalize_links(urls)
+        existing = extract_urls(links_text())
+        final = existing + [u for u in new if u not in existing]
+        if not new:
+            return final
+        content = links_text().rstrip()
+        content = (content + "\n" if content else "") + "\n".join(
+            u for u in final if u not in existing) + "\n"
+        storage.atomic_write_text(LINKS_FILE, content)
+        return _refresh_links_cache(content)
+
+
+def replace_links(text):
+    """Somente administrador: substitui a lista completa."""
+    urls = normalize_links(extract_urls(text))
     if not urls:
         raise ValueError("Nenhum link valido encontrado (precisa conter /detail/)")
-    LINKS_FILE.write_text(
-        "# LYPlay - um link /detail/ por linha (edite aqui ou no app)\n\n"
-        + "\n".join(urls) + "\n", encoding="utf-8")
-    global _link_mtime
-    _link_mtime = LINKS_FILE.stat().st_mtime
-    _links_cache.clear()
-    _links_cache.extend(urls)
-    _cache.clear()
-    return urls
+    with storage.file_lock():
+        storage.atomic_write_text(
+            LINKS_FILE,
+            "# LYPlay - um link /detail/ por linha (edite aqui ou no app)\n\n"
+            + "\n".join(urls) + "\n")
+        return _refresh_links_cache()
 
 
 def read_links():
-    """Le links.txt na cada requisicao (edicao a quente)."""
+    """Le links.txt em cada requisicao (edicao a quente)."""
     global _link_mtime, _links_cache
     try:
         mtime = LINKS_FILE.stat().st_mtime
@@ -116,17 +267,115 @@ def read_links():
     if mtime != _link_mtime:
         _link_mtime = mtime
         _links_cache = extract_urls(links_text())
+        netguard.set_source_hosts(_hosts_from_links(_links_cache))
     return _links_cache
+
+
+# ---------------- migracao segura do catalogo (links.txt) ----------------
+
+def _link_entry_count(data: bytes) -> int:
+    """Conta links (ignora linhas vazias e comentarios), sem expor conteudo."""
+    return sum(1 for line in data.decode("utf-8", errors="ignore").splitlines()
+               if line.strip() and not line.strip().startswith("#"))
+
+
+def _migration_paths(source=None) -> tuple[Path, Path]:
+    src = Path(source).expanduser() if source else BASE / "links.txt"
+    if not src.is_absolute():
+        src = BASE / src
+    return src.resolve(), LINKS_FILE
+
+
+def migrate_links(source=None) -> dict:
+    """Copia o catalogo atual para LYPLAY_DATA_DIR sem sobrescrever nada.
+
+    Origem padrao: links.txt ao lado do codigo (ou --from / LYPLAY_LINKS_SOURCE).
+    Destino: LINKS_FILE, que respeita LYPLAY_DATA_DIR.
+
+    Regras: se o destino ja existir, nada e alterado; antes de copiar, um backup
+    da origem e gravado em LYPLAY_BACKUP_DIR (padrao: <dados>/backups). A copia e
+    byte a byte: sem normalizar quebras de linha, deduplicar ou reordenar links.
+    """
+    src, dst = _migration_paths(source)
+    with storage.file_lock():
+        if dst.exists():
+            return {
+                "status": "skipped", "source": str(src), "destination": str(dst),
+                "backup": None, "entries": 0, "bytes": 0,
+                "reason": "destino-existente",
+            }
+        if not src.is_file():
+            raise FileNotFoundError(f"arquivo de origem nao encontrado: {src}")
+        if src.resolve() == dst.resolve():
+            return {
+                "status": "skipped", "source": str(src), "destination": str(dst),
+                "backup": None, "entries": 0, "bytes": 0, "reason": "mesmo-arquivo",
+            }
+
+        data = src.read_bytes()
+        backup_dir = Path(os.environ.get("LYPLAY_BACKUP_DIR")
+                          or (storage.data_dir() / "backups")).expanduser()
+        if not backup_dir.is_absolute():
+            backup_dir = BASE / backup_dir
+        backup_dir = backup_dir.resolve()
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = backup_dir / f"links.txt.pre-migrate.{stamp}.bak"
+        shutil.copy2(src, backup)
+        storage.atomic_write_bytes(dst, data)
+
+    if dst.read_bytes() != data:
+        raise OSError("catalogo migrado nao confere com a origem")
+    return {
+        "status": "migrated", "source": str(src), "destination": str(dst),
+        "backup": str(backup), "entries": _link_entry_count(data),
+        "bytes": len(data), "reason": None,
+    }
+
+
+def migrate_cli(argv: list[str]) -> int:
+    source = None
+    if "--from" in argv:
+        i = argv.index("--from")
+        if i + 1 >= len(argv):
+            print("ERRO: --from requer um caminho", file=sys.stderr)
+            return 2
+        source = argv[i + 1]
+        extras = [a for j, a in enumerate(argv) if j not in (i, i + 1)]
+        if extras:
+            print("ERRO: argumento desconhecido: " + redact(" ".join(extras)),
+                  file=sys.stderr)
+            return 2
+    elif os.environ.get("LYPLAY_LINKS_SOURCE"):
+        source = os.environ["LYPLAY_LINKS_SOURCE"]
+    elif argv:
+        print("ERRO: argumento desconhecido: " + redact(" ".join(argv)),
+              file=sys.stderr)
+        return 2
+
+    try:
+        result = migrate_links(source)
+    except (OSError, ValueError) as exc:
+        print("Falha na migracao: " + redact(str(exc)), file=sys.stderr)
+        return 1
+
+    if result["status"] == "migrated":
+        print("Catalogo migrado com backup: "
+              f"{result['entries']} links, {result['bytes']} bytes.")
+        print(f"Destino: {result['destination']}")
+        print(f"Backup: {result['backup']}")
+    else:
+        print("Destino ja possui links.txt; nada foi alterado.")
+        print(f"Destino: {result['destination']}")
+    return 0
 
 
 # ---------------- estado por usuario (progresso + favoritos + prefs) ----------------
 
-_state_lock = threading.Lock()
-
-
 def valid_user(user):
+    """Identidade sempre vem da sessao; nunca de params do navegador."""
     u = str(user or "").strip().lower()
-    return u if u in USERS else DEFAULT_USER
+    return u if re.fullmatch(r"[a-z0-9_][a-z0-9_.-]{1,31}", u) else DEFAULT_USER
 
 
 def user_file(user):
@@ -134,17 +383,8 @@ def user_file(user):
 
 
 def user_name(user):
-    return USERS.get(valid_user(user), USERS[DEFAULT_USER])
-
-
-def request_user(q=None, headers=None):
-    """Usuario vem da query (?user=) ou do header X-LYPlay-User."""
-    u = ""
-    if q:
-        u = (q.get("user") or [""])[0]
-    if not u and headers:
-        u = headers.get("X-LYPlay-User") or ""
-    return valid_user(u)
+    rec = auth.get_user(user)
+    return (rec or {}).get("name") or valid_user(user)
 
 
 def empty_state():
@@ -163,12 +403,16 @@ def fill_state(state, data):
     return state
 
 
+def _write_state_unlocked(state, user=DEFAULT_USER):
+    """Escrita atomica; chamador ja deteve storage.file_lock()."""
+    storage.atomic_write_text(
+        user_file(user), json.dumps(state, ensure_ascii=False, indent=2))
+
+
 def write_state(state, user=DEFAULT_USER):
-    """Escrita atomica: nunca corrompe o arquivo se o processo cair no meio."""
-    f = user_file(user)
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, f)
+    """Escrita atomica e com lock entre threads/workers."""
+    with storage.file_lock():
+        _write_state_unlocked(state, user)
 
 
 def read_state(user=DEFAULT_USER):
@@ -184,7 +428,7 @@ def read_state(user=DEFAULT_USER):
     if uid == DEFAULT_USER and STATE_FILE.is_file():
         try:
             fill_state(state, json.loads(STATE_FILE.read_text(encoding="utf-8")))
-            write_state(state, uid)
+            _write_state_unlocked(state, uid)
         except Exception:
             pass
     return state
@@ -192,7 +436,8 @@ def read_state(user=DEFAULT_USER):
 
 def update_state(changes, user=DEFAULT_USER):
     uid = valid_user(user)
-    with _state_lock:  # evita que dois aparelhos sobrescrevam a mesma escrita
+    # Lock entre threads E workers: toda a transacao leitura+escrita e atomica.
+    with storage.file_lock():
         state = read_state(uid)
         state.setdefault("prefs", {})
         progress = changes.get("progress")
@@ -209,7 +454,7 @@ def update_state(changes, user=DEFAULT_USER):
         prefs = changes.get("prefs")
         if isinstance(prefs, dict):
             state["prefs"].update(prefs)
-        write_state(state, uid)
+        _write_state_unlocked(state, uid)
         return state
 
 
@@ -231,8 +476,10 @@ def clean_name(name):
 
 def meta_from_page(url):
     """Extrai dados do titulo + temporadas de qualquer URL /detail/ ."""
-    data, _ = get(url)
-    p = parse_next_data(data.decode("utf-8", "ignore"))
+    data, _ = get_source(url)
+    text = data.decode("utf-8", "ignore")
+    netguard.learn_from_text(text)
+    p = parse_next_data(text)
     host = urllib.parse.urlparse(url).netloc
     param = str(p.get("websiteParam") or "")
     if not param:
@@ -356,7 +603,7 @@ def expand_library():
                 except Exception:
                     pass
         except Exception as e:
-            print("erro ao ler", url, e, file=sys.stderr)
+            print("erro ao ler", redact(url), e, file=sys.stderr)
             # fallback: mostra pelo menos o titulo mesmo se o site falhar
             host = urllib.parse.urlparse(url).netloc
             parts = [x for x in url.rstrip("/").split("/") if x]
@@ -380,33 +627,49 @@ def unique_hosts():
     ))
 
 
+def public_items(items):
+    """O catálogo do navegador nao precisa da URL bruta da pagina de origem."""
+    return [{k: v for k, v in item.items() if k != "sourceUrl"} for item in items]
+
+
 def site_search(host, query):
     """Tenta a busca nativa do site (varios nomes de parametro) e retorna_normalizado."""
+    host = netguard.validate_host(host, "source")
+    query = str(query or "")[:100]
     key = f"search:{host}:{query.lower()}"
     def load():
         found = []
         for name in ("keyword", "q", "search", "wd"):
             url = f"https://{host}/pt/search?{name}={urllib.parse.quote(query)}"
             try:
-                data, _ = get(url, timeout=15)
-                p = parse_next_data(data.decode("utf-8", "ignore"))
+                data, _ = get_source(url, timeout=15)
+                text = data.decode("utf-8", "ignore")
+                netguard.learn_from_text(text)
+                p = parse_next_data(text)
             except Exception:
                 continue
             rows = p.get("searchRes") or p.get("searchResults") or []
             if rows:
                 for r in rows:
-                    param = r.get("websiteParam")
-                    if not param:
+                    param = str(r.get("websiteParam") or "")
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", param):
                         continue
-                    domain = r.get("domain") or host
+                    domain = netguard.normalize_host(r.get("domain") or host)
+                    if not netguard.is_allowed_host(domain):
+                        domain = host
                     kind = "movie" if str(r.get("domainType")) == "0" else "drama"
+                    item_url = f"https://{domain}/pt/detail/{kind}/{param}"
+                    try:
+                        netguard.validate_url(item_url, "source", resolve=False)
+                    except ValueError:
+                        continue
                     found.append({
                         "title": clean_name(r.get("name")) or r.get("name") or "Sem título",
                         "cover": r.get("coverVerticalUrl") or "",
                         "category": "movie" if kind == "movie" else "series",
                         "host": domain,
                         "param": param,
-                        "url": f"https://{domain}/pt/detail/{kind}/{param}",
+                        "url": item_url,
                         "fromSite": True,
                     })
                 break
@@ -415,7 +678,7 @@ def site_search(host, query):
 
 
 def discover(query):
-    query = (query or "").strip()
+    query = str(query or "").strip()[:100]
     if len(query) < 2:
         return []
     results = []
@@ -446,39 +709,58 @@ def discover(query):
     return list({x.get("url") or x["title"]: x for x in results}.values())
 
 
+def safe_param(param):
+    p = str(param or "")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", p):
+        raise ValueError("Parametro do titulo invalido")
+    return p
+
+
 def page_meta(host, param):
+    host = netguard.validate_host(host, "source")
+    param = safe_param(param)
     key = f"page:{host}:{param}"
     def load():
         url = f"https://{host}/pt/detail/drama/{param}/1"
         try:
-            data, _ = get(url)
-            return parse_next_data(data.decode("utf-8", "ignore"))
+            data, _ = get_source(url)
+            text = data.decode("utf-8", "ignore")
+            netguard.learn_from_text(text)
+            return parse_next_data(text)
         except Exception:
             # filmes ficam em /detail/movie/ sem numero de episodio
             url = f"https://{host}/pt/detail/movie/{param}"
-            data, _ = get(url)
-            return parse_next_data(data.decode("utf-8", "ignore"))
+            data, _ = get_source(url)
+            text = data.decode("utf-8", "ignore")
+            netguard.learn_from_text(text)
+            return parse_next_data(text)
     return cached(key, 40 * 60, load)
 
 
 def build_episode(host, param, ep, is_movie=False, fresh=False):
     """Busca no site os dados do episodio e devolve fontes/legendas."""
-    key = f"ep:{host}:{param}:{ep}"
-    if (not fresh and key in _cache and time.time() - _cache[key][0] < 15 * 60
-            and ep < 100 and '/movie/' not in str(host)):
-        # Episodios antigos nao mudam: evita refetch desnecessario ao voltar
-        # para um episodio ja assistido (o token e gerado novamente no proxy).
-        return _cache[key][1]
+    host = netguard.validate_host(host, "source")
+    param = safe_param(param)
+    ep = max(1, min(10000, int(ep or 1)))
+    key = f"ep:{host}:{param}:{ep}:{1 if is_movie else 0}"
+    # Episodios antigos nao mudam: evita refetch ao voltar a um episodio.
+    # O TTL e o mesmo do cached(); o limite de bytes cuida da memoria.
     def load():
         url = (f"https://{host}/pt/detail/movie/{param}" if is_movie
                else f"https://{host}/pt/detail/drama/{param}/{ep}")
-        data, _ = get(url)
-        p = parse_next_data(data.decode("utf-8", "ignore"))
+        data, _ = get_source(url)
+        text = data.decode("utf-8", "ignore")
+        netguard.learn_from_text(text)
+        p = parse_next_data(text)
         sources = []
         order = {"GROOT_SD": 0, "GROOT_LD": 1, "GROOT_FD": 2}
         for m in p.get("mediaInfoList") or []:
             u = m.get("mediaUrl")
             if not u:
+                continue
+            try:
+                u = netguard.url_string(netguard.validate_url(u, "asset", resolve=False))
+            except ValueError:
                 continue
             code = m.get("currentDefinition") or ""
             label = {"GROOT_SD": "720p", "GROOT_LD": "540p", "GROOT_FD": "360p"}.get(code, code or "auto")
@@ -492,13 +774,17 @@ def build_episode(host, param, ep, is_movie=False, fresh=False):
         subs = []
         if ev:
             for s in ev.get("subtitlingList") or []:
-                if s.get("subtitlingUrl") and s.get("languageAbbr"):
-                    subs.append({"url": s["subtitlingUrl"],
-                                 "label": s.get("language") or s["languageAbbr"],
-                                 "lang": s["languageAbbr"]})
+                u = s.get("subtitlingUrl")
+                if not u or not s.get("languageAbbr"):
+                    continue
+                try:
+                    u = netguard.url_string(netguard.validate_url(u, "asset", resolve=False))
+                except ValueError:
+                    continue
+                subs.append({"url": u, "label": s.get("language") or s["languageAbbr"],
+                             "lang": s["languageAbbr"]})
         return {"sources": sources, "subtitles": subs,
                 "currentEpisode": p.get("currentEpisodeNumber")}
-    # fresh=True busca de novo: tokens HLS expiram e a TV precisa de URLs validas.
     return load() if fresh else cached(key, 20 * 60, load)
 
 
@@ -506,548 +792,106 @@ def abs_url(base, url):
     return urllib.parse.urljoin(base, url)
 
 
-# ----------------rede / TV (DLNA) ----------------
+def _rate(handler, prefix, limit):
+    if not auth.rate_limit(prefix + client_ip(handler), limit, 60):
+        raise ValueError("Muitas requisicoes. Aguarde um instante.")
 
-def lan_ip():
-    """IP da maquina na rede local (para celular/TV acessarem o player)."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+def _asset_headers(host):
+    return {"Referer": f"https://{host}/", "Origin": f"https://{host}"}
+
+
+def _fetch_asset(target, host, timeout=30):
+    return netguard.get(target, timeout=timeout, headers=_asset_headers(host), purpose="asset")
+
+
+def _proxied(url, host):
+    """Reescreve um segmento para /media; descarta destinos nao permitidos."""
     try:
-        s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
-    except Exception:
-        try:
-            return socket.gethostbyname(socket.gethostname())
-        except Exception:
-            return "127.0.0.1"
-    finally:
-        s.close()
-
-
-def lan_info():
-    ip = lan_ip()
-    port = srv_port.value if hasattr(srv_port, "value") else 8000
-    return {"ip": ip, "port": port, "url": f"http://{ip}:{port}"}
-
-
-class PortHolder:
-    value = 8000
-
-
-srv_port = PortHolder()
-
-
-def ssdp_devices(timeout=4):
-    """Descobre Media Renderers (Smart TVs, Chromecast com DLNA, etc.) na rede."""
-    msg = ('M-SEARCH * HTTP/1.1\r\n'
-           'HOST: 239.255.255.250:1900\r\n'
-           'MAN: "ssdp:discover"\r\n'
-           'MX: 2\r\n'
-           'ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n').encode()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
-    locations = set()
-    try:
-        sock.sendto(msg, ("239.255.255.250", 1900))
-        end = time.time() + timeout
-        sock.settimeout(0.5)
-        while time.time() < end:
-            try:
-                data, _ = sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            text = data.decode("utf-8", "ignore")
-            m = re.search(r'(?i)location:\s*(\S+)', text)
-            if m:
-                locations.add(m.group(1).strip())
-    except Exception as e:
-        print("SSDP:", e, file=sys.stderr)
-    finally:
-        sock.close()
-    return list(locations)
-
-
-def device_info(location):
-    """Le o XML do aparelho e extrai o endpoint de controle do AVTransport."""
-    data, _ = get(location, timeout=8)
-    root = data.decode("utf-8", "ignore")
-    name = re.search(r"<friendlyName>(.*?)</friendlyName>", root, re.S | re.I)
-    model = re.search(r"<modelName>(.*?)</modelName>", root, re.S | re.I)
-    services = re.findall(r"<service>(.*?)</service>", root, re.S | re.I)
-    control = None
-    for s in services:
-        st = re.search(r"<serviceType>(.*?)</serviceType>", s, re.S | re.I)
-        cu = re.search(r"<controlURL>(.*?)</controlURL>", s, re.S | re.I)
-        if st and cu and "AVTransport" in st.group(1):
-            control = urllib.parse.urljoin(location, cu.group(1).strip())
-            break
-    if not control:
-        raise ValueError("Aparelho sem AVTransport (nao aceita reproduzir video)")
-    return {
-        "location": location,
-        "controlURL": control,
-        "name": (name.group(1).strip() if name else "TV na rede"),
-        "model": (model.group(1).strip() if model else ""),
-    }
-
-
-def soap_call(control_url, action, params):
-    body = (f'<?xml version="1.0" encoding="utf-8"?>'
-            f'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
-            f's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
-            f'<s:Body><u:{action} xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
-            + "".join(f"<{k}>{v}</{k}>" for k, v in params.items())
-            + f'</u:{action}></s:Body></s:Envelope>')
-    req = urllib.request.Request(
-        control_url, data=body.encode("utf-8"), method="POST",
-        headers={"Content-Type": 'text/xml; charset="utf-8"',
-                 "SOAPACTION": f'"urn:schemas-upnp-org:service:AVTransport:1#{action}"',
-                 "User-Agent": "LYPlay/1.0"})
-    try:
-        urllib.request.urlopen(req, timeout=10).read()
-    except urllib.error.HTTPError as e:
-        err = e.read(400).decode("utf-8", "ignore")
-        m = re.search(r"<s:Text>(.*?)</s:Text>", err, re.S)
-        if m and "human readable" not in m.group(1):
-            raise ValueError(m.group(1)[:120])
-        raise
-    return True
-
-
-def soap_query(control_url, action, params):
-    """Igual soap_call, mas devolve o XML de resposta (para consultar o estado)."""
-    body = ('<?xml version="1.0" encoding="utf-8"?>'
-            f'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
-            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
-            f'<s:Body><u:{action} xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
-            + "".join(f"<{k}>{v}</{k}>" for k, v in params.items())
-            + f'</u:{action}></s:Body></s:Envelope>')
-    req = urllib.request.Request(
-        control_url, data=body.encode("utf-8"), method="POST",
-        headers={"Content-Type": 'text/xml; charset="utf-8"',
-                 "SOAPACTION": f'"urn:schemas-upnp-org:service:AVTransport:1#{action}"',
-                 "User-Agent": "LYPlay/1.0"})
-    return urllib.request.urlopen(req, timeout=10).read().decode("utf-8", "ignore")
-
-
-def dlna_seconds(text):
-    """Converte '0:24:29' ou '0:00:07.584' em segundos."""
-    try:
-        parts = [float(x) for x in str(text).split(":")]
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    except Exception:
-        return 0.0
-
-
-def cast_to_tv(device, url, title):
-    info = device_info(device)
-    # HLS (.m3u8) precisa do MIME correto; alguns renderizadores exigem GET/
-    # HTTP com esse tipo, outros aceitam apenas video/mp4.
-    mime = ("application/vnd.apple.mpegurl" if ".m3u8" in url.lower()
-            else "video/mp4")
-    metadata = (
-        '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
-        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
-        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
-        '<item id="0" parentID="-1" restricted="1">'
-        f'<dc:title>{xml_escape(title or "LYPlay")}</dc:title>'
-        '<upnp:class>object.item.videoItem</upnp:class>'
-        f'<res protocolInfo="http-get:*:{mime}:*">{xml_escape(url)}</res>'
-        '</item></DIDL-Lite>'
-    )
-    # Samsung recusa SetAVTransportURI enquanto esta tocando: para primeiro.
-    try:
-        soap_call(info["controlURL"], "Stop", {"InstanceID": "0"})
-    except Exception:
-        pass
-    soap_call(info["controlURL"], "SetAVTransportURI", {
-        "InstanceID": "0", "CurrentURI": xml_escape(url),
-        "CurrentURIMetaData": xml_escape(metadata),
-    })
-    soap_call(info["controlURL"], "Play", {"InstanceID": "0", "Speed": "1"})
-    return info
-
-
-# ---------------- MP4 para TVs (a maioria nao toca HLS) ----------------
-
-_tv_jobs = {}
-_tv_lock = threading.Lock()
-
-
-def tv_key(host, param, ep, movie, quality):
-    raw = f"{host}|{param}|{ep}|{movie}|{quality}"
-    return hashlib.sha1(raw.encode()).hexdigest()[:16]
-
-
-def tv_status(key):
-    with _tv_lock:
-        job = dict(_tv_jobs.get(key) or {})
-    if not job:
-        f = TV_CACHE / (key + ".mp4")
-        if f.is_file() and f.stat().st_size > 10000:
-            return {"key": key, "status": "ready", "progress": 100,
-                    "url": "/tv/" + f.name}
-        return {"key": key, "status": "idle", "progress": 0}
-    job["key"] = key
-    return job
-
-
-def tv_trim():
-    """Mantem o cache dentro do limite, apagando os episodios mais antigos."""
-    files = sorted(TV_CACHE.glob("*.mp4"), key=lambda f: f.stat().st_mtime)
-    total = sum(f.stat().st_size for f in files)
-    for f in files:
-        if total <= TV_CACHE_LIMIT:
-            break
-        try:
-            total -= f.stat().st_size
-            f.unlink()
-            with _tv_lock:
-                for k, j in list(_tv_jobs.items()):
-                    if j.get("file") == f.name:
-                        _tv_jobs.pop(k, None)
-        except OSError:
-            pass
-
-
-def tv_worker(key, local, total, final):
-    """Converte HLS -> MP4 sem re-codificar (sem perda de qualidade)."""
-    tmp = TV_CACHE / (key + ".part.mp4")
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-extension_picky", "0",
-           "-i", local, "-c", "copy", "-movflags", "+faststart",
-           "-progress", "pipe:1", "-nostats", "-y", str(tmp)]
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True, bufsize=1)
-        for line in proc.stdout:
-            if not line.startswith(("out_time_us=", "out_time_ms=")):
-                continue
-            try:
-                secs = float(line.split("=", 1)[1])
-                if "out_time_ms=" in line:
-                    secs /= 1000.0  # ffmpeg antigo: campo em milissegundos
-                else:
-                    secs /= 1000000.0
-            except ValueError:
-                continue
-            pct = min(99, int(secs / total * 100)) if total else 0
-            with _tv_lock:
-                if key in _tv_jobs:
-                    _tv_jobs[key]["progress"] = pct
-        rc = proc.wait()
-        if rc != 0 or not tmp.is_file() or tmp.stat().st_size < 10000:
-            raise ValueError(f"ffmpeg falhou (codigo {rc})")
-        os.replace(tmp, final)
-        tv_trim()
-        with _tv_lock:
-            _tv_jobs[key] = {"status": "ready", "progress": 100,
-                             "url": "/tv/" + final.name, "file": final.name}
-    except Exception as e:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        with _tv_lock:
-            _tv_jobs[key] = {"status": "error", "progress": 0, "error": str(e)[:200]}
-        print("ERRO TV", key, repr(e), file=sys.stderr)
-
-
-def tv_prepare(host, param, ep, movie, quality="720p"):
-    """Prepara o episodio em MP4; se ja estiver pronto/devolve o cache na hora."""
-    if not host or not param:
-        return {"status": "error", "error": "Episodio sem host/parametro"}
-    key = tv_key(host, param, ep, bool(movie), quality)
-    current = tv_status(key)
-    if current["status"] in ("ready", "preparing"):
-        return current
-    try:
-        d = build_episode(host, param, ep, is_movie=bool(movie), fresh=True)
-        if not d["sources"]:
-            raise ValueError("Site nao devolveu fontes de video")
-        src = next((s["url"] for s in d["sources"] if s["label"] == quality),
-                   d["sources"][0]["url"])
-        local = (f"http://127.0.0.1:{srv_port.value}/media?url="
-                 f"{urllib.parse.quote(src, safe='')}&host={urllib.parse.quote(host, safe='')}")
-        playlist, _ = get(local, timeout=40)
-        total = sum(float(x) for x in re.findall(
-            r"#EXTINF:([\d.]+)", playlist.decode("utf-8", "ignore")))
-    except Exception as e:
-        return {"key": key, "status": "error", "progress": 0, "error": str(e)[:200]}
-    with _tv_lock:
-        _tv_jobs[key] = {"status": "preparing", "progress": 0}
-    threading.Thread(target=tv_worker, args=(key, local, total, TV_CACHE / (key + ".mp4")),
-                     daemon=True).start()
-    return tv_status(key)
-
-
-# ---------------- auto-próximo na TV ----------------
-
-_tv_auto = {}
-_tv_auto_lock = threading.Lock()
-_tv_owner = {}          # aparelho -> usuario que esta transmitindo
-_tv_owner_lock = threading.Lock()
-
-
-def tv_owner(device):
-    with _tv_owner_lock:
-        return _tv_owner.get(device)
-
-
-def tv_set_owner(device, user):
-    with _tv_owner_lock:
-        _tv_owner[device] = valid_user(user)
-
-
-def tv_clear_owner(device, user=None):
-    with _tv_owner_lock:
-        current = _tv_owner.get(device)
-        if user and current and current != valid_user(user):
-            return False
-        _tv_owner.pop(device, None)
-        return True
-
-
-def tv_auto_status(device=None):
-    with _tv_auto_lock:
-        if device:
-            s = _tv_auto.get(device)
-            return dict(s) if s else None
-        return [dict(s) for s in _tv_auto.values()]
-
-
-def tv_auto_stop(device, user=None):
-    """Para a sessao. Com user, so para se a sessao for desse usuario."""
-    with _tv_auto_lock:
-        s = _tv_auto.get(device)
-        if not s:
-            return False
-        if user and valid_user(user) != s.get("user"):
-            return False
-        s["stop"] = True
-        _tv_auto.pop(device, None)
-        return True
-
-
-def tv_auto_next(seasons, param, ep):
-    seasons = [s for s in (seasons or [])
-               if int(s.get("episodes") or 0) > 0 or s.get("param") == param]
-    idx = next((i for i, s in enumerate(seasons) if s.get("param") == param), -1)
-    if idx < 0:
+        safe = netguard.url_string(netguard.validate_url(url, "asset", resolve=False))
+    except ValueError:
         return None
-    count = int(seasons[idx].get("episodes") or 0)
-    if not count or ep < count:
-        return param, ep + 1
-    for s in seasons[idx + 1:]:
-        if int(s.get("episodes") or 0) > 0:
-            return s.get("param"), 1
-    return None
-
-
-def tv_auto_loop(device):
-    fails = 0
-    while True:
-        time.sleep(5)
-        with _tv_auto_lock:
-            s = dict(_tv_auto.get(device) or {})
-        if not s or s.get("stop"):
-            return
-        try:
-            ctrl = device_info(device)["controlURL"]
-            info = soap_query(ctrl, "GetTransportInfo", {"InstanceID": "0"})
-            pos_xml = soap_query(ctrl, "GetPositionInfo", {"InstanceID": "0"})
-            m = re.search(r"<CurrentTransportState>(.*?)</CurrentTransportState>", info)
-            state = m.group(1) if m else "UNKNOWN"
-            m = re.search(r"<RelTime>(.*?)</RelTime>", pos_xml)
-            pos = dlna_seconds(m.group(1)) if m else 0.0
-            m = re.search(r"<TrackDuration>(.*?)</TrackDuration>", pos_xml)
-            dur = dlna_seconds(m.group(1)) if m else 0.0
-            fails = 0
-        except Exception:
-            fails += 1
-            if fails >= 6:
-                tv_auto_stop(device)
-                return
-            continue
-
-        if state == "PLAYING":
-            with _tv_auto_lock:
-                if device in _tv_auto:
-                    _tv_auto[device]["played"] = True
-                    _tv_auto[device]["pos"] = pos
-                    _tv_auto[device]["dur"] = dur
-            continue
-        if not s.get("played") or state not in ("STOPPED", "NO_MEDIA_PRESENT"):
-            continue
-        # Parou no meio: foi o usuario, nao fim de episodio.
-        if s.get("dur") and s.get("pos") and s["pos"] < s["dur"] * 0.85:
-            tv_auto_stop(device)
-            return
-
-        nxt = tv_auto_next(s.get("seasons"), s["param"], int(s["ep"]))
-        if not nxt:
-            tv_auto_stop(device)
-            return
-        # Marca o episodio anterior como assistido no estado compartilhado.
-        try:
-            end = s.get("dur") or s.get("pos") or 1
-            key = f"{s.get('itemId', '')}|{s['param']}|{s['ep']}"
-            update_state({"progress": {key: {
-                "itemId": s.get("itemId"), "parentId": None,
-                "seasonParam": s["param"], "ep": int(s["ep"]),
-                "time": end, "duration": end, "updated": int(time.time() * 1000),
-                "title": s.get("title", ""),
-            }}}, s.get("user"))
-        except Exception:
-            pass
-        param, ep = nxt
-        st = tv_prepare(s["host"], param, ep, s.get("movie", False), s.get("quality", "720p"))
-        deadline = time.time() + 900
-        while st.get("status") == "preparing" and time.time() < deadline:
-            time.sleep(3)
-            st = tv_status(st.get("key", ""))
-            with _tv_auto_lock:
-                if device not in _tv_auto or _tv_auto[device].get("stop"):
-                    return
-        if st.get("status") != "ready":
-            tv_auto_stop(device)
-            return
-        url = lan_info()["url"] + st["url"]
-        title = f"{s.get('baseTitle', 'LYPlay')} • Ep {ep}"
-        try:
-            cast_to_tv(device, url, title)
-        except Exception:
-            tv_auto_stop(device)
-            return
-        with _tv_auto_lock:
-            if device in _tv_auto:
-                _tv_auto[device].update({"param": param, "ep": ep, "played": False,
-                                         "pos": 0, "dur": 0, "title": title})
-
-
-def tv_auto_start(device, host, param, ep, movie, quality, seasons, item_id, title,
-                  user=DEFAULT_USER):
-    tv_auto_stop(device)
-    session = {"device": device, "user": valid_user(user), "host": host,
-               "param": param, "ep": int(ep), "movie": bool(movie),
-               "quality": quality or "720p", "seasons": seasons or [],
-               "itemId": item_id, "title": title, "baseTitle": title,
-               "played": False, "pos": 0, "dur": 0, "stop": False}
-    with _tv_auto_lock:
-        _tv_auto[device] = session
-    threading.Thread(target=tv_auto_loop, args=(device,), daemon=True).start()
-    return dict(session)
-
-
-def serve_tv_file(handler, name):
-    """Entrega o MP4 com suporte a Range (a TV precisa para adiantar/voltar)."""
-    if not re.fullmatch(r"[a-f0-9]{16}\.mp4", name):
-        return handler.text("404", "text/plain", 404)
-    f = TV_CACHE / name
-    if not f.is_file():
-        return handler.text("404", "text/plain", 404)
-    size = f.stat().st_size
-    start, end = 0, size - 1
-    code = 200
-    rng = handler.headers.get("Range")
-    if rng:
-        m = re.match(r"bytes=(\d*)-(\d*)", rng)
-        if m:
-            if m.group(1):
-                start = int(m.group(1))
-            if m.group(2):
-                end = min(int(m.group(2)), size - 1)
-            if start >= size or end < start:
-                handler.send_response(416)
-                handler.send_header("Content-Range", f"bytes */{size}")
-                handler.end_headers()
-                return
-            code = 206
-    handler.send_response(code)
-    handler.send_header("Content-Type", "video/mp4")
-    handler.send_header("Accept-Ranges", "bytes")
-    handler.send_header("Content-Length", str(end - start + 1))
-    if code == 206:
-        handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-    handler.send_header("Cache-Control", "public, max-age=86400")
-    handler.end_headers()
-    if handler.command == "HEAD":
-        return
-    try:
-        with f.open("rb") as fh:
-            fh.seek(start)
-            rest = end - start + 1
-            while rest > 0:
-                chunk = fh.read(min(256 * 1024, rest))
-                if not chunk:
-                    break
-                handler.wfile.write(chunk)
-                rest -= len(chunk)
-    except (BrokenPipeError, ConnectionResetError):
-        pass
-
-
-_rewritten = {}  # url do segmento -> novo m3u8 com o hdntl mais recente
+    return ("/media?url=" + urllib.parse.quote(safe, safe="")
+            + "&host=" + urllib.parse.quote(host, safe=""))
 
 
 def serve_media(handler, url, host):
-    """Proxy de m3u8/segmentos/legendas: adiciona headers e reescreve URLs relativas."""
-    key = "media:" + url
-    data, headers = cached(key, 3 * 60, lambda: get(
-        url, timeout=30, headers={"Referer": f"https://{host}/", "Origin": f"https://{host}"}))
-    ctype = headers.get("Content-Type", "").split(";")[0].strip()
+    """Proxy de m3u8/segmentos/legendas com validacao de destino em cada salto."""
+    _rate(handler, "media:", 900)
+    host = netguard.validate_host(host, "source")
+    target = netguard.url_string(netguard.validate_url(url, "asset"))
+
+    def load():
+        return _fetch_asset(target, host, 30)
+
+    try:
+        data, headers, target = cached("media:" + target, MEDIA_TTL, load)
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError("Falha ao buscar o segmento") from e
+    ctype = headers.get("Content-Type", "").split(";")[0].strip().lower()
+    if ctype and ctype not in MEDIA_TYPES:
+        raise ValueError("Tipo de midia nao permitido")
     if not ctype:
-        ctype = "application/vnd.apple.mpegurl" if ".m3u8" in url else "video/mp2t"
-    raw_ctype = headers.get("Content-Type", "")
-    is_playlist = (".m3u8" in url or "mpegurl" in ctype
-                   or "mpegURL" in raw_ctype or "#EXTM3U" in data[:20].decode("utf-8", "ignore"))
+        ctype = "application/vnd.apple.mpegurl" if ".m3u8" in target else "video/mp2t"
+    raw_ctype = str(headers.get("Content-Type", "")).lower()
+    is_playlist = (".m3u8" in target or "mpegurl" in ctype or "mpegurl" in raw_ctype
+                   or "#EXTM3U" in data[:20].decode("utf-8", "ignore"))
 
     if is_playlist:
         text = data.decode("utf-8", "ignore")
+        # CDNs citadas no playlist tambem podem ser proxadas com seguranca.
+        netguard.learn_from_text(text)
         out = []
-        base = url
-        if "#EXT-X-PLAYLIST-TYPE:VOD" in text:
-            _rewritten[url] = text
+        base = target
+        # O mapa segmento -> playlist evita duplicar o m3u8 inteiro por
+        # segmento (era o que inflava a memoria no cache antigo).
         for line in text.splitlines():
             if line.startswith("#"):
                 if "URI=" in line:
-                    line = re.sub(r'URI="([^"]+)"',
-                                  lambda m: 'URI="/media?url=' + urllib.parse.quote(abs_url(base, m.group(1))) + '&host=' + urllib.parse.quote(host) + '"', line)
+                    def replace_uri(m):
+                        proxied = _proxied(abs_url(base, m.group(1)), host)
+                        return 'URI="' + (proxied or m.group(1)) + '"'
+                    line = re.sub(r'URI="([^"]+)"', replace_uri, line)
                 out.append(line)
             elif line.strip():
+                proxied = _proxied(abs_url(base, line.strip()), host)
+                if not proxied:
+                    continue
                 seg = abs_url(base, line.strip())
-                out.append("/media?url=" + urllib.parse.quote(seg) + "&host=" + urllib.parse.quote(host))
+                out.append(proxied)
                 if "#EXT-X-BYTERANGE" not in text and "hdntl" in seg:
-                    _rewritten[seg] = text
+                    _rewritten.set(seg, target, PLAYLIST_TTL)
         data = ("\n".join(out) + "\n").encode()
-    elif url in _rewritten and "hdntl" in url:
-        # Token hdntl expira rapido: se o segmento falhar, recarrega o m3u8 e
-        # reescreve o mesmo segmento com o token novo (transparente para o player).
-        playlist = _rewritten[url]
-        playlist_url = next((u for u, t in _rewritten.items() if t == playlist and ".m3u8" in u), None)
+    elif "hdntl" in target:
+        # Token hdntl expira rapido: recarrega o m3u8 e troca o token do segmento.
+        playlist_url = _rewritten.get(target)
+        new_ctype = None
         if playlist_url:
             try:
-                fresh, _ = get(playlist_url, timeout=30,
-                               headers={"Referer": f"https://{host}/", "Origin": f"https://{host}"})
+                fresh, _, playlist_url = _fetch_asset(playlist_url, host, 30)
                 text = fresh.decode("utf-8", "ignore")
-                base = playlist_url
+                netguard.learn_from_text(text)
                 for line in text.splitlines():
                     if line.startswith("#") or not line.strip():
                         continue
-                    seg = abs_url(base, line.strip())
-                    _rewritten[seg] = text
-                    if urllib.parse.urlsplit(seg).path == urllib.parse.urlsplit(url).path:
-                        try:
-                            data, headers = get(seg, timeout=30,
-                                                headers={"Referer": f"https://{host}/", "Origin": f"https://{host}"})
-                            ctype = headers.get("Content-Type", "").split(";")[0].strip() or "video/mp2t"
-                            break
-                        except Exception:
-                            pass
+                    seg = abs_url(playlist_url, line.strip())
+                    _rewritten.set(seg, playlist_url, PLAYLIST_TTL)
+                    if urllib.parse.urlsplit(seg).path == urllib.parse.urlsplit(target).path:
+                        data, headers, _ = _fetch_asset(seg, host, 30)
+                        new_ctype = (headers.get("Content-Type", "").split(";")[0]
+                                     .strip().lower())
+                        break
             except Exception:
                 pass
+        if new_ctype:
+            if new_ctype not in MEDIA_TYPES:
+                raise ValueError("Tipo de midia nao permitido")
+            ctype = new_ctype
     handler.send_response(200)
     handler.send_header("Content-Type", ctype)
-    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Cache-Control", "public, max-age=60")
     handler.send_header("Content-Length", str(len(data)))
     handler.end_headers()
@@ -1055,52 +899,68 @@ def serve_media(handler, url, host):
         handler.wfile.write(data)
 
 
-_image_cache = {}     # url -> (timestamp, content-type, bytes)
-
-
-def serve_image(handler, raw_url):
+def serve_image(handler, raw_url, source_host=""):
     """Proxy de capas: os sites bloqueiam <img> vindo de outro dominio (hotlink)."""
-    parts = urllib.parse.urlsplit(raw_url)
-    if parts.scheme not in ("http", "https"):
-        return handler.text("bad url", "text/plain", 400)
+    _rate(handler, "image:", 300)
+    parsed = netguard.validate_url(raw_url, "asset")
+    site = netguard.normalize_host(parsed.hostname or "")
+    netguard.validate_host(site, "asset")
+    # Algumas CDNs exigem o host do site de origem como Referer. O host vem do
+    # frontend, mas so entra nos cabecalhos se for um nome valido.
+    referer = netguard.normalize_host(source_host)
+    if len(referer) > 253 or not re.fullmatch(r"[a-z0-9.\-_]+", referer):
+        referer = site
     # URL pode vir com caracteres chineses no nome do arquivo.
     target = urllib.parse.urlunsplit((
-        parts.scheme, parts.netloc,
-        urllib.parse.quote(parts.path, safe="/%"),
-        urllib.parse.quote(parts.query, safe="=&%"),
-        ""))
+        parsed.scheme, parsed.netloc,
+        urllib.parse.quote(parsed.path, safe="/%"),
+        urllib.parse.quote(parsed.query, safe="=&%"), ""))
     item = _image_cache.get(target)
-    if not item or time.time() - item[0] > 24 * 3600:
-        site = parts.netloc.split(".", 1)[-1] if parts.netloc.startswith("img.") else parts.netloc
-        data, headers = get(target, timeout=20, headers={
-            "Referer": f"https://{site}/", "Origin": f"https://{site}",
+    if item is None:
+        headers = _headers()
+        headers.update({
+            "Referer": f"https://{referer}/", "Origin": f"https://{referer}",
             "Accept": "image/avif,image/webp,image/png,image/jpeg,*/*",
         })
-        ctype = headers.get("Content-Type", "").split(";")[0].strip()
-        if not ctype.startswith("image/"):
+        data, headers, _ = netguard.get(target, timeout=20, headers=headers,
+                                        purpose="asset")
+        ctype = headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if ctype not in IMAGE_TYPES:
             raise ValueError("A URL nao e uma imagem")
-        item = (time.time(), ctype, data)
-        _image_cache[target] = item
+        item = (ctype, data)
+        _image_cache.set(target, item, IMAGE_TTL)
+    ctype, payload = item
     handler.send_response(200)
-    handler.send_header("Content-Type", item[1])
+    handler.send_header("Content-Type", ctype)
+    handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Cache-Control", "public, max-age=86400")
-    handler.send_header("Content-Length", str(len(item[2])))
+    handler.send_header("Content-Length", str(len(payload)))
     handler.end_headers()
     if handler.command != "HEAD":
-        handler.wfile.write(item[2])
+        handler.wfile.write(payload)
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LYPlay/1.0"
+    server_version = "LYPlay/1.1.0"
+    timeout = IDLE_TIMEOUT
 
     def log_message(self, fmt, *args):
-        print("[%s] %s" % (self.address_string(), fmt % args), file=sys.stderr)
+        try:
+            who = self.address_string()
+        except Exception:
+            who = "?"
+        print("[%s] %s" % (who, redact(fmt % args)), file=sys.stderr)
 
-    def json(self, obj, status=200):
+    def json(self, obj, status=200, headers=None):
         data = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'")
+        # Set-Cookie so enviado aqui, apos o status line (BaseHTTPRequestHandler).
+        for key, value in headers or []:
+            self.send_header(key, value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -1110,6 +970,7 @@ class Handler(BaseHTTPRequestHandler):
             data = data.encode()
         self.send_response(status)
         self.send_header("Content-Type", ctype)
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", f"public, max-age={cache}")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -1133,205 +994,263 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
-    def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        q = urllib.parse.parse_qs(parsed.query)
-        user = request_user(q, self.headers)
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-        except Exception as e:
-            return self.json({"error": "JSON invalido: " + str(e)}, 400)
-        if parsed.path == "/api/tv/autonext/stop":
-            device = str(body.get("device") or "")
-            if not tv_auto_stop(device, user):
-                owner = tv_owner(device)
-                if owner and owner != user:
-                    return self.json({"error": f"A TV está com {user_name(owner)}",
-                                      "owner": owner, "name": user_name(owner)}, 409)
-            return self.json({"ok": True})
-        if parsed.path == "/api/tv/autonext/start":
-            device = str(body.get("device") or "")
-            owner = tv_owner(device)
-            if owner and owner != user and not body.get("takeover"):
-                return self.json({"error": f"A TV está com {user_name(owner)}",
-                                  "owner": owner, "name": user_name(owner)}, 409)
-            try:
-                tv_set_owner(device, user)
-                session = tv_auto_start(
-                    device, str(body.get("host") or ""),
-                    str(body.get("param") or ""), int(body.get("ep") or 1),
-                    bool(body.get("movie")), str(body.get("quality") or "720p"),
-                    body.get("seasons") or [], str(body.get("itemId") or ""),
-                    str(body.get("baseTitle") or "LYPlay"), user)
-                return self.json({"ok": True, "session": session})
-            except Exception as e:
-                return self.json({"error": str(e)}, 400)
-        if parsed.path == "/api/tv/prepare":
-            try:
-                return self.json(tv_prepare(
-                    str(body.get("host") or ""), str(body.get("param") or ""),
-                    int(body.get("ep") or 1), bool(body.get("movie")),
-                    str(body.get("quality") or "720p")))
-            except Exception as e:
-                return self.json({"error": str(e)}, 400)
-        if parsed.path == "/api/cast":
-            device = str(body.get("device") or "")
-            owner = tv_owner(device)
-            if owner and owner != user and not body.get("takeover"):
-                return self.json({"error": f"A TV está com {user_name(owner)}",
-                                  "owner": owner, "name": user_name(owner)}, 409)
-            try:
-                info = cast_to_tv(device, body.get("url", ""), body.get("title", ""))
-                tv_set_owner(device, user)
-                return self.json({"ok": True, "device": info, "user": user})
-            except Exception as e:
-                if owner:
-                    tv_set_owner(device, owner)
-                return self.json({"error": str(e)}, 502)
-        if parsed.path == "/api/cast/stop":
-            device = str(body.get("device") or "")
-            if not tv_clear_owner(device, user):
-                owner = tv_owner(device)
-                return self.json({"error": f"A TV está com {user_name(owner)}",
-                                  "owner": owner, "name": user_name(owner)}, 409)
-            tv_auto_stop(device, user)
-            try:
-                info = device_info(device)
-                soap_call(info["controlURL"], "Stop", {"InstanceID": "0"})
-                return self.json({"ok": True})
-            except Exception as e:
-                tv_set_owner(device, user)
-                return self.json({"error": str(e)}, 502)
-        if parsed.path == "/api/state":
-            try:
-                return self.json(update_state(body, user))
-            except Exception as e:
-                return self.json({"error": str(e)}, 400)
-        if parsed.path != "/api/links":
-            return self.text("404", "text/plain", 404)
-        try:
-            text = body.get("text")
-            if text is None:
-                urls = body.get("links") or []
-                if not isinstance(urls, list):
-                    return self.json({"error": "links deve ser uma lista"}, 400)
-                text = "\n".join(str(u) for u in urls)
-            if body.get("append"):
-                text = links_text() + "\n" + text
-            urls = write_links(text)
-            return self.json({"ok": True, "links": urls, "items": expand_library()})
-        except Exception as e:
-            return self.json({"error": str(e)}, 400)
+    def read_body(self, limit=1_000_000):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length < 0 or length > limit:
+            raise ValueError("Corpo da requisicao muito grande")
+        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        obj = json.loads(raw or "{}")
+        if not isinstance(obj, dict):
+            raise ValueError("JSON deve ser um objeto")
+        return obj
 
-    def do_GET(self):
+    def deny(self, status, msg):
+        return self.json({"error": msg}, status)
+
+    @staticmethod
+    def admin_only(session):
+        return session["user"].get("role") == "admin"
+
+    def do_POST(self):
+        self.client_ip = client_ip(self)
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         q = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/api/auth/csrf":
+            if not auth.origin_ok(self):
+                return self.deny(403, "CSRF invalido")
+            if not auth.rate_limit("csrf:" + client_ip(self), 30, 60):
+                return self.deny(429, "Muitas requisicoes")
+            token = auth.new_csrf(self)
+            return self.json({"csrf": token}, headers=[
+                ("Set-Cookie", auth.csrf_cookie_header(self, token))])
+
         try:
-            if path == "/api/users":
-                return self.json({"users": [{"id": k, "name": v} for k, v in USERS.items()]})
+            body = self.read_body()
+        except Exception as e:
+            return self.deny(400, "JSON invalido: " + redact(str(e))[:120])
+
+        if path == "/api/login":
+            if not auth.origin_ok(self) or not auth.csrf_ok(self, None, body, q):
+                return self.deny(403, "CSRF invalido")
+            user, err = auth.authenticate(self, body.get("username"), body.get("password"))
+            if not user:
+                return self.deny(401, err or "Usuario ou senha invalidos")
+            remember = bool(body.get("remember"))
+            sid, token = auth.create_session(user["id"], remember=remember)
+            max_age = 30 * 24 * 3600 if remember else None
+            return self.json({"ok": True, "user": user, "csrf": token}, headers=[
+                ("Set-Cookie", auth.session_cookie_header(self, sid, max_age)),
+                ("Set-Cookie", auth.csrf_cookie_header(self, token, max_age)),
+            ])
+
+        session = auth.current_session(self)
+        if not session:
+            return self.deny(401, "Entre na sua conta")
+        if not auth.origin_ok(self) or not auth.csrf_ok(self, session, body, q):
+            return self.deny(403, "CSRF invalido")
+        uid = session["user"]["id"]
+
+        try:
+            if path == "/api/logout":
+                auth.destroy_session(session["sid"])
+                return self.json({"ok": True}, headers=auth.clear_cookie_headers(self))
+
+            if path == "/api/account/password":
+                rec = auth.get_user(uid) or {}
+                if not auth.verify_password(rec.get("password", ""),
+                                            str(body.get("current") or "")):
+                    return self.deny(400, "Senha atual incorreta")
+                auth.set_password(uid, str(body.get("new") or ""))
+                return self.json({"ok": True})
+
+            if path.startswith("/api/admin/"):
+                if not self.admin_only(session):
+                    return self.deny(403, "Acesso restrito ao administrador")
+                if path == "/api/admin/users":
+                    user = auth.create_user(
+                        str(body.get("id") or ""), str(body.get("name") or ""),
+                        str(body.get("password") or ""), str(body.get("role") or "guest"))
+                    return self.json({"ok": True, "user": user, "users": auth.list_users()})
+                if path == "/api/admin/users/state":
+                    target = auth.validate_username(body.get("id"))
+                    if target == uid:
+                        return self.deny(400, "Voce nao pode bloquear a si mesmo")
+                    auth.set_disabled(target, bool(body.get("disabled")))
+                    return self.json({"ok": True, "users": auth.list_users()})
+                if path == "/api/admin/users/password":
+                    auth.set_password(auth.validate_username(body.get("id")),
+                                      str(body.get("password") or ""))
+                    return self.json({"ok": True})
+                if path == "/api/admin/users/role":
+                    target = auth.validate_username(body.get("id"))
+                    if target == uid:
+                        return self.deny(400, "Voce nao pode alterar seu proprio perfil")
+                    auth.set_role(target, str(body.get("role") or "guest"))
+                    return self.json({"ok": True, "users": auth.list_users()})
+                return self.deny(404, "Rota nao encontrada")
+
             if path == "/api/state":
-                return self.json(read_state(request_user(q, self.headers)))
-            if path == "/api/tv/status":
-                return self.json(tv_status((q.get("key") or [""])[0]))
-            if path == "/api/tv/owner":
-                dev = (q.get("device") or [""])[0]
-                owner = tv_owner(dev)
-                return self.json({"owner": owner,
-                                  "name": user_name(owner) if owner else None})
-            if path == "/api/tv/autonext/status":
-                dev = (q.get("device") or [""])[0]
-                return self.json({"session": tv_auto_status(dev) if dev else tv_auto_status()})
-            if path.startswith("/tv/") and path.endswith(".mp4"):
-                return serve_tv_file(self, path[4:])
-            if path == "/api/network":
-                return self.json(lan_info())
-            if path == "/api/devices":
-                refresh = (q.get("refresh") or ["0"])[0] == "1"
-                if refresh:
-                    _cache.pop("devices", None)
-                def scan():
-                    out = []
-                    for loc in ssdp_devices(4):
-                        try:
-                            out.append(device_info(loc))
-                        except Exception:
-                            pass
-                    return out
-                return self.json({"devices": cached("devices", 60, scan)})
+                if not auth.rate_limit("state:" + session["sid"][:16], 300, 60):
+                    return self.deny(429, "Muitas requisicoes")
+                return self.json(update_state(body, uid))
+
+            if path == "/api/links/append":
+                urls = body.get("links")
+                if urls is None:
+                    urls = [u for u in re.split(r"[\s,;]+", str(body.get("text") or "")) if u]
+                if not isinstance(urls, list):
+                    return self.deny(400, "links deve ser uma lista")
+                links = append_links([str(u) for u in urls[:50]])
+                payload = {
+                    "ok": True, "count": len(links), "hosts": unique_hosts(),
+                    "items": public_items(expand_library()),
+                }
+                # URLs brutas do links.txt sao exclusivas do administrador.
+                if self.admin_only(session):
+                    payload["links"] = links
+                return self.json(payload)
+
             if path == "/api/links":
-                return self.json({"links": read_links(), "text": links_text()})
-            if path == "/api/discover":
-                query = (q.get("q") or [""])[0]
-                return self.json({"results": discover(query),
-                                  "hosts": unique_hosts(), "query": query})
-            if path == "/api/library":
-                return self.json({"items": expand_library()})
+                if not self.admin_only(session):
+                    return self.deny(403, "Somente o administrador pode editar a lista completa")
+                text = body.get("text")
+                if text is None:
+                    values = body.get("links")
+                    if not isinstance(values, list):
+                        return self.deny(400, "links deve ser uma lista")
+                    text = "\n".join(str(v) for v in values[:500])
+                links = replace_links(str(text))
+                return self.json({"ok": True, "links": links,
+                                  "items": public_items(expand_library())})
+
             if path == "/api/reload":
+                if not auth.rate_limit("reload:" + session["sid"][:16], 30, 60):
+                    return self.deny(429, "Muitas requisicoes")
                 _cache.clear()
-                _meta_cache.clear()
-                return self.json({"ok": True, "items": expand_library()})
-            if path == "/api/episodes":
-                host = (q.get("host") or [""])[0]
-                param = (q.get("param") or [""])[0]
-                if not host or not param:
-                    return self.json({"error": "host/param obrigatorios"}, 400)
-                p = page_meta(host, param)
-                eps = []
-                for e in p.get("episodeVo") or []:
-                    eps.append({"number": int(e.get("seriesNo") or e.get("name") or 0),
-                                "title": e.get("name") or "",
-                                "image": e.get("imageUrl") or ""})
-                seasons = []
-                for s in p.get("seasons") or []:
-                    if not s.get("websiteParam"):
-                        continue
-                    seasons.append({"name": s.get("name") or "Temporada",
-                                    "param": s["websiteParam"],
-                                    "active": bool(s.get("active")),
-                                    "episodes": max(len(s.get("episodes") or []),
-                                                    len(eps) if s.get("active") else 0)})
-                return self.json({"episodes": eps, "seasons": seasons,
-                                  "currentEpisode": int(p.get("currentEpisodeNumber") or 1)})
-            if path == "/api/play":
-                host = (q.get("host") or [""])[0]
-                param = (q.get("param") or [""])[0]
-                ep = int((q.get("ep") or ["1"])[0])
-                is_movie = (q.get("movie") or ["0"])[0] == "1"
-                if not host or not param:
-                    return self.json({"error": "host/param obrigatorios"}, 400)
-                return self.json(build_episode(host, param, ep, is_movie))
+                _media_cache.clear()
+                sync_source_hosts()
+                return self.json({"ok": True, "items": public_items(expand_library())})
+
+            return self.text("404", "text/plain", 404)
+        except ValueError as e:
+            return self.deny(400, redact(str(e))[:200])
+        except Exception as e:
+            print("ERRO POST", redact(path), repr(e), file=sys.stderr)
+            return self.deny(502, "Falha ao processar a requisicao")
+
+    def do_GET(self):
+        self.client_ip = client_ip(self)
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        q = urllib.parse.parse_qs(parsed.query)
+        session = None
+        # /image e /media tambem sao privados: o navegador so os chama com sessao.
+        if path.startswith("/api/") or path in ("/image", "/media"):
+            session = auth.current_session(self)
+            if not session:
+                return self.deny(401, "Entre na sua conta")
+        if path.startswith("/api/"):
+            if not auth.rate_limit("api:" + session["sid"][:16], 300, 60):
+                return self.deny(429, "Muitas requisicoes")
+        try:
+            if path.startswith("/api/"):
+                uid = session["user"]["id"]
+                if path == "/api/auth/me":
+                    return self.json({"user": auth.public_user(session["user"]),
+                                      "csrf": session["csrf"]})
+                if path == "/api/state":
+                    return self.json(read_state(uid))
+                if path == "/api/link-hosts":
+                    return self.json({"hosts": unique_hosts()})
+                if path == "/api/links":
+                    if not self.admin_only(session):
+                        return self.deny(403, "Somente o administrador pode ver os links brutos")
+                    return self.json({"links": read_links(), "text": links_text()})
+                if path == "/api/admin/users":
+                    if not self.admin_only(session):
+                        return self.deny(403, "Acesso restrito ao administrador")
+                    return self.json({"users": auth.list_users()})
+                if path == "/api/admin/status":
+                    if not self.admin_only(session):
+                        return self.deny(403, "Acesso restrito ao administrador")
+                    return self.json({"users": len(auth.list_users()),
+                                      "sessions": auth.session_count(),
+                                      "links": len(read_links()),
+                                      "items": len(expand_library()),
+                                      "uptime": int(time.time() - _started)})
+                if path == "/api/discover":
+                    query = str((q.get("q") or [""])[0])[:100]
+                    return self.json({"results": discover(query),
+                                      "hosts": unique_hosts(), "query": query})
+                if path == "/api/library":
+                    return self.json({"items": public_items(expand_library())})
+                if path == "/api/episodes":
+                    p = page_meta((q.get("host") or [""])[0], (q.get("param") or [""])[0])
+                    eps = []
+                    for e in p.get("episodeVo") or []:
+                        eps.append({"number": int(e.get("seriesNo") or e.get("name") or 0),
+                                    "title": e.get("name") or "",
+                                    "image": e.get("imageUrl") or ""})
+                    seasons = []
+                    for s in p.get("seasons") or []:
+                        if not s.get("websiteParam"):
+                            continue
+                        seasons.append({"name": s.get("name") or "Temporada",
+                                        "param": s["websiteParam"],
+                                        "active": bool(s.get("active")),
+                                        "episodes": max(len(s.get("episodes") or []),
+                                                        len(eps) if s.get("active") else 0)})
+                    return self.json({"episodes": eps, "seasons": seasons,
+                                      "currentEpisode": int(p.get("currentEpisodeNumber") or 1)})
+                if path == "/api/play":
+                    host = (q.get("host") or [""])[0]
+                    param = (q.get("param") or [""])[0]
+                    if not host or not param:
+                        return self.deny(400, "host/param obrigatorios")
+                    ep = int((q.get("ep") or ["1"])[0])
+                    is_movie = (q.get("movie") or ["0"])[0] == "1"
+                    return self.json(build_episode(host, param, ep, is_movie))
+                return self.deny(404, "Rota nao encontrada")
             if path == "/image":
-                url = (q.get("url") or [""])[0]
-                if not url.startswith(("http://", "https://")):
-                    return self.text("bad url", "text/plain", 400)
-                return serve_image(self, url)
+                return serve_image(self, (q.get("url") or [""])[0],
+                                   (q.get("host") or [""])[0])
             if path == "/media":
-                url = (q.get("url") or [""])[0]
-                # parse_qs nao converte '+' em espaco: usa %20 no lugar (o site
-                # aceita espacos codificados, mas nao aceita '+').
-                url = url.replace(" ", "%20")
+                # parse_qs nao converte '+' em espaco: usa %20 no lugar.
+                url = str((q.get("url") or [""])[0]).replace(" ", "%20")
                 host = (q.get("host") or [""])[0] or urllib.parse.urlparse(url).netloc
-                if not url.startswith("https://"):
-                    return self.text("bad url", "text/plain", 400)
                 return serve_media(self, url, host)
             return self.static_file(path)
+        except ValueError as e:
+            return self.deny(400, redact(str(e))[:200])
         except urllib.error.HTTPError as e:
             return self.json({"error": f"HTTP {e.code} no site de origem"}, 502)
         except Exception as e:
-            print("ERRO", path, repr(e), file=sys.stderr)
-            return self.json({"error": str(e)}, 502)
+            print("ERRO GET", redact(path), repr(e), file=sys.stderr)
+            return self.json({"error": redact(str(e))[:200]}, 502)
+
+
+class LyPlayHTTPServer(ThreadingHTTPServer):
+    """Servidor HTTP com backlog maior e threads daemon para nao segurar o processo."""
+
+    request_queue_size = REQUEST_QUEUE_SIZE
+    daemon_threads = True
 
 
 if __name__ == "__main__":
+    sync_source_hosts()
+    if len(sys.argv) > 1 and sys.argv[1] == "migrate-links":
+        sys.exit(migrate_cli(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] in ("setup-admin", "reset-password"):
+        sys.exit(auth.admin_cli(sys.argv[1:]))
     port = int(os.environ.get("PORT", "8000"))
     srv = None
     # Se a porta estiver ocupada (ex.: outra instancia aberta), tenta as proximas.
     for attempt in range(20):
         candidate = port + attempt
         try:
-            srv = ThreadingHTTPServer(("0.0.0.0", candidate), Handler)
+            srv = LyPlayHTTPServer((BIND, candidate), Handler)
             port = candidate
             break
         except OSError:
@@ -1340,9 +1259,12 @@ if __name__ == "__main__":
         print(f"Nao foi possivel abrir uma porta entre {port} e {port + 19}.")
         print("Feche outros programas ou rode: PORT=9000 python3 server.py")
         sys.exit(1)
-    srv_port.value = port
+    warning = bind_warning(BIND)
+    if warning:
+        print(warning, file=sys.stderr)
     print(f"LYPlay rodando em http://localhost:{port}")
-    print(f"Rede local: {lan_info()['url']}")
+    if not auth.load_users():
+        print("AVISO: nenhum usuario cadastrado. Rode: python3 server.py setup-admin")
     print("Abra esse endereco no navegador. Ctrl+C para parar.")
     try:
         srv.serve_forever()

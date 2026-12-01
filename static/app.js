@@ -7,33 +7,19 @@ const store = {
     try { return JSON.parse(localStorage.getItem('lyplay:' + key)) ?? def; }
     catch { return def; }
   },
-  set(key, val) { localStorage.setItem('lyplay:' + key, JSON.stringify(val)); }
+  set(key, val) {
+    try { localStorage.setItem('lyplay:' + key, JSON.stringify(val)); }
+    catch { /* localStorage cheio/desligado: nao pode quebrar a pagina */ }
+  }
 };
 
-/* Perfis sem login: Leonardo, Yasmin e Casal. A aba guarda o perfil ativo em
-   sessionStorage (cada aba pode ter um perfil); localStorage guarda so o ultimo
-   usado, para abas novas heredarem. */
-const DEFAULT_USERS = [
-  { id: 'leonardo', name: 'Leonardo' },
-  { id: 'yasmin', name: 'Yasmin' },
-  { id: 'casal', name: 'Casal' }
-];
-let users = DEFAULT_USERS.slice();
-function initialUser() {
-  const urlUser = new URLSearchParams(location.search).get('user');
-  const raw = urlUser || sessionStorage.getItem('lyplay:tabUser')
-    || localStorage.getItem('lyplay:user') || 'leonardo';
-  return users.some(u => u.id === raw) ? raw : 'leonardo';
-}
-let currentUser = initialUser();
-sessionStorage.setItem('lyplay:tabUser', currentUser);
-localStorage.setItem('lyplay:user', currentUser);
-
-function userName(id = currentUser) {
-  return users.find(u => u.id === id)?.name || 'Leonardo';
-}
-function withUser(path) {
-  return path + (path.includes('?') ? '&' : '?') + 'user=' + encodeURIComponent(currentUser);
+/* Sessao autenticada: a identidade vem do cookie HttpOnly, nunca do navegador. */
+let me = null;
+function userName() { return me?.name || 'Usuário'; }
+function isAdmin() { return me?.role === 'admin'; }
+function csrfToken() {
+  const m = document.cookie.match(/(?:^|; )lyplay_csrf=([^;]+)/);
+  return (m ? decodeURIComponent(m[1]) : '') || me?.csrf || '';
 }
 
 /* Progresso e favoritos ficam no SERVIDOR, separados por perfil. */
@@ -51,7 +37,7 @@ async function loadState() {
 
 async function migrateLocalState() {
   // O localStorage antigo pertence ao perfil original (Leonardo).
-  if (currentUser !== 'leonardo' || store.get('stateMigrated', false)) return;
+  if (!me || me.id !== 'leonardo' || store.get('stateMigrated', false)) return;
   const localP = store.get('progress', {}) || {};
   const localF = store.get('favorites', []) || [];
   const changes = {};
@@ -69,30 +55,45 @@ async function migrateLocalState() {
     try {
       const data = await apiPost('/api/state', changes);
       appState = { progress: data.progress || {}, favorites: data.favorites || [] };
-    } catch (e) { /* mantem o que tinha se o servidor falhar */ }
+    } catch (e) { /* mantem o que tinha se o servidor falhar */ return; }
   }
   store.set('stateMigrated', true);
 }
 
 function saveProgressEntry(key, value) {
+  const anterior = appState.progress[key];
   appState.progress[key] = value;
-  return apiPost('/api/state', { progress: { [key]: value } }).catch(() => {});
+  return apiPost('/api/state', { progress: { [key]: value } }).catch(e => {
+    if (anterior === undefined) delete appState.progress[key];
+    else appState.progress[key] = anterior;
+    throw e;
+  });
 }
 
 function removeStateEntry(key) {
+  const anterior = appState.progress[key];
   delete appState.progress[key];
-  return apiPost('/api/state', { removeProgress: [key] }).catch(() => {});
+  return apiPost('/api/state', { removeProgress: [key] }).catch(e => {
+    if (anterior !== undefined) appState.progress[key] = anterior;
+    throw e;
+  });
 }
 
 function saveFavorites(favs) {
+  const anterior = appState.favorites;
   appState.favorites = favs;
-  return apiPost('/api/state', { favorites: favs }).catch(() => {});
+  return apiPost('/api/state', { favorites: favs }).catch(e => {
+    appState.favorites = anterior;
+    throw e;
+  });
 }
 
 function beaconState(changes) {
   try {
-    navigator.sendBeacon(withUser('/api/state'),
-      new Blob([JSON.stringify(changes)], { type: 'application/json' }));
+    // sendBeacon nao consegue enviar cabecalhos: o CSRF vai no corpo.
+    const payload = Object.assign({}, changes, { _csrf: csrfToken() });
+    navigator.sendBeacon('/api/state',
+      new Blob([JSON.stringify(payload)], { type: 'application/json' }));
   } catch (e) { /* sem beacon: o save periodico ja cobre */ }
 }
 
@@ -106,6 +107,11 @@ const state = {
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+/* Para strings dentro de atributos onclick="...": escapa o JS antes do HTML. */
+function js(s) {
+  return esc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    .replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
 }
 function fmtTime(s) {
   if (!isFinite(s) || s < 0) return '0:00';
@@ -125,12 +131,22 @@ function seasonOf(item, sp) {
   return (item.seasons || []).find(s => s.param === sp);
 }
 
-async function api(path) {
-  const r = await fetch(withUser(path), { headers: { 'X-LYPlay-User': currentUser } });
-  const j = await r.json();
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = csrfToken();
+  const r = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, { headers }));
+  if (r.status === 401 && path !== '/api/login') {
+    me = null;
+    appState = { progress: {}, favorites: [] };
+    library = [];
+    renderProfileButton();
+    showLogin('Sua sessão expirou. Entre novamente.');
+  }
+  let j = {};
+  try { j = await r.json(); } catch (e) { /* resposta vazia */ }
   if (!r.ok) {
     const err = new Error(j.error || 'Erro na requisição');
-    Object.assign(err, j);
+    Object.assign(err, j, { status: r.status });
     throw err;
   }
   return j;
@@ -142,10 +158,10 @@ async function loadLibrary(reload = false) {
   const main = $('#loading');
   main.classList.remove('hide');
   try {
-    const data = await api('/api/' + (reload ? 'reload' : 'library'));
+    const data = reload ? await apiPost('/api/reload') : await api('/api/library');
     library = data.items;
     store.set('library', library);
-    api('/api/links').then(l => store.set('hosts', [...new Set(l.links.map(u => new URL(u).host))])).catch(() => {});
+    api('/api/link-hosts').then(l => store.set('hosts', l.hosts || [])).catch(() => {});
     render();
   } catch (e) {
     library = store.get('library', []);
@@ -181,28 +197,32 @@ function renderContinue() {
     const done = Math.min(100, Math.round(p.time / p.duration * 100));
     const epLabel = item.category === 'movie' ? 'Filme' : `Ep ${p.ep}`;
     const season = seasonOf(item, p.seasonParam);
-    return `<article class="continue-card" onclick="openDetail('${esc(item.id)}')">
+    return `<article class="continue-card" onclick="openDetail('${js(item.id)}')">
       <div class="continue-poster">
         ${posterHtml(item)}
-        <button class="playmini" onclick="event.stopPropagation();play('${esc(item.id)}', ${p.ep}, '${esc(p.seasonParam || '')}')">▶</button>
+        <button class="playmini" onclick="event.stopPropagation();play('${js(item.id)}', ${p.ep}, '${js(p.seasonParam || '')}')">▶</button>
       </div>
       <div class="continue-info">
         <b>${esc(titleOf(item))}</b>
         <small>${esc(season ? season.name + ' • ' : '')}${epLabel} • ${fmtTime(p.duration - p.time)} restantes</small>
         <div class="bar"><i style="width:${done}%"></i></div>
       </div>
-      <button class="x" title="Remover" onclick="event.stopPropagation();removeProgress('${esc(key)}')">×</button>
+      <button class="x" title="Remover" onclick="event.stopPropagation();removeProgress('${js(key)}')">×</button>
     </article>`;
   }).join('');
 }
 
-function imgUrl(src) {
-  // os sites bloqueiam <img> externo (hotlink); a imagem passa pelo nosso servidor
-  return src ? '/image?url=' + encodeURIComponent(src) : '';
+function imgUrl(src, host = '') {
+  // os sites bloqueiam <img> externo (hotlink); a imagem passa pelo nosso servidor.
+  // O host de origem ajuda a CDN a aceitar o Referer da capa.
+  if (!src) return '';
+  let url = '/image?url=' + encodeURIComponent(src);
+  if (host) url += '&host=' + encodeURIComponent(host);
+  return url;
 }
 
 function posterHtml(item, big = false) {
-  const src = imgUrl(item.cover || item.backdrop);
+  const src = imgUrl(item.cover || item.backdrop, item.host);
   const fail = `this.onerror=null;this.style.display='none';this.nextElementSibling.style.display='flex'`;
   return src
     ? `<img src="${esc(src)}" alt="" loading="lazy" onerror="${fail}"><div class="poster-fallback" style="display:none">${esc(titleOf(item).slice(0, 2).toUpperCase())}</div>`
@@ -214,16 +234,40 @@ function posterHtml(item, big = false) {
    nao serve, porque mistura legenda e quase todo titulo tem pt. */
 let filterPt = store.get('filterPt', false);
 
-/* Modo compacto manual: nao e salvo, entao ao recarregar volta ao layout normal. */
-let mobileMode = false;
-function toggleMobileMode() {
-  mobileMode = !mobileMode;
-  document.body.classList.toggle('mobile-mode', mobileMode);
+/* Layout: a escolha manual fica neste navegador (lyplay:layout) e prevalece
+   sobre a deteccao automatica pela largura da area de visualizacao. */
+let layoutInfo = window.LYPlayLayout
+  ? window.LYPlayLayout.initial
+  : { manual: null, detected: 'desktop', mode: 'desktop' };
+
+function syncLayoutButton() {
   const b = $('#mobileBtn');
-  b.classList.toggle('on', mobileMode);
-  b.setAttribute('aria-pressed', String(mobileMode));
+  if (!b) return;
+  const on = layoutInfo.mode === 'mobile';
+  b.classList.toggle('on', on);
+  b.setAttribute('aria-pressed', String(on));
+  b.title = on
+    ? 'Usar layout desktop neste navegador'
+    : 'Ativar layout compacto para celular neste navegador';
+  b.textContent = on ? '🖥 Desktop' : '📱 Celular';
+}
+
+function applyLayout() {
+  if (!window.LYPlayLayout) return layoutInfo;
+  layoutInfo = window.LYPlayLayout.apply();
+  syncLayoutButton();
   syncPlayerLayout();
-  toast(mobileMode ? 'Modo celular ligado' : 'Modo celular desligado');
+  return layoutInfo;
+}
+
+function toggleMobileMode() {
+  const atual = applyLayout().mode;
+  const proximo = atual === 'mobile' ? 'desktop' : 'mobile';
+  if (window.LYPlayLayout) window.LYPlayLayout.write(proximo);
+  applyLayout();
+  toast(proximo === 'mobile'
+    ? 'Modo celular ativado neste navegador'
+    : 'Modo desktop ativado neste navegador');
 }
 
 function hasPtAudio(item) {
@@ -247,12 +291,12 @@ async function renderGrid() {
   $('#resultCount').textContent = `${items.length} título${items.length === 1 ? '' : 's'}` + (filterPt ? ' · só áudio PT' : '');
   $('#grid').innerHTML = items.map(item => {
     const p = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
-    return `<article class="card" onclick="openDetail('${esc(item.id)}')">
+    return `<article class="card" onclick="openDetail('${js(item.id)}')">
       <div class="poster">
         ${posterHtml(item)}
         <span class="badge">${item.category === 'movie' ? 'FILME' : (item.anime ? 'ANIME' : 'SÉRIE')}</span>
         ${(item.langs || []).length ? `<span class="lang">${esc(item.langs.slice(0, 2).join(' · '))}</span>` : ''}
-        <button class="fav ${favs.includes(item.id) ? 'on' : ''}" title="Favorito" onclick="event.stopPropagation();toggleFav('${esc(item.id)}')">♥</button>
+        <button class="fav ${favs.includes(item.id) ? 'on' : ''}" title="Favorito" onclick="event.stopPropagation();toggleFav('${js(item.id)}')">♥</button>
         ${p && p.duration ? `<div class="cardbar"><i style="width:${Math.min(100, Math.round(p.time / p.duration * 100))}%"></i></div>` : ''}
       </div>
       <h3>${esc(titleOf(item))}</h3>
@@ -268,7 +312,7 @@ async function renderExplore() {
   $('#exploreHelp').classList.remove('hide');
   const box = $('#siteButtons');
   const hosts = store.get('hosts', []);
-  box.innerHTML = hosts.map(h => `<button class="sitebtn" onclick="openSiteSearch('${esc(h)}')">${esc(h)} ↗</button>`).join('');
+  box.innerHTML = hosts.map(h => `<button class="sitebtn" onclick="openSiteSearch('${js(h)}')">${esc(h)} ↗</button>`).join('');
   const q = ui.query.trim();
   $('#resultCount').textContent = q ? 'Buscando…' : 'Digite um nome para explorar';
   if (q.length < 2) {
@@ -283,7 +327,7 @@ async function renderExplore() {
     store.set('hosts', data.hosts || []);
     $('#resultCount').textContent = `${data.results.length} resultado(s)`;
     $('#grid').innerHTML = data.results.map(r => {
-      const src = imgUrl(r.cover);
+      const src = imgUrl(r.cover, r.host);
       const img = src
         ? `<img src="${esc(src)}" alt="" loading="lazy" onerror="this.style.display='none'">`
         : `<div class="poster-fallback">${esc((r.title || '').slice(0, 2).toUpperCase())}</div>`;
@@ -291,7 +335,7 @@ async function renderExplore() {
         <div class="poster">${img}<span class="badge">${r.category === 'movie' ? 'FILME' : 'SÉRIE'}</span></div>
         <h3>${esc(r.title)}</h3>
         <p>${esc(r.host)}${r.episodes ? ' · ' + r.episodes + ' eps' : ''}</p>
-        <button class="btn addbtn ${r.inLibrary ? 'done' : ''}" onclick="${r.inLibrary ? `openLibraryByParam('${esc(r.param)}','${esc(r.host)}')` : `pendingLink='${esc(r.url)}';addPendingLink()`}">
+        <button class="btn addbtn ${r.inLibrary ? 'done' : ''}" onclick="${r.inLibrary ? `openLibraryByParam('${js(r.param)}','${js(r.host)}')` : `pendingLink='${js(r.url)}';addPendingLink()`}">
           ${r.inLibrary ? '✓ Na biblioteca' : '+ Adicionar'}
         </button>
       </article>`;
@@ -317,36 +361,21 @@ async function addPendingLink() {
   pendingLink = null;
   toast('Adicionando à biblioteca…');
   try {
-    await apiPost('/api/links', { links: [url], append: true });
+    await apiPost('/api/links/append', { links: [url] });
     await loadLibrary(true);
     toast('Adicionado! Já está na sua biblioteca.');
   } catch (e) { toast('Erro: ' + e.message); }
 }
 
-async function apiPost(path, body) {
-  const r = await fetch(withUser(path), {
+async function apiPost(path, body = {}) {
+  return api(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-LYPlay-User': currentUser },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
-  const j = await r.json();
-  if (!r.ok) {
-    const err = new Error(j.error || 'Erro ao salvar');
-    Object.assign(err, j);
-    throw err;
-  }
-  return j;
 }
 
-/* ---------------- perfis ---------------- */
-
-async function loadUsers() {
-  try {
-    const d = await api('/api/users');
-    if (Array.isArray(d.users) && d.users.length) users = d.users;
-  } catch (e) { /* mantem a lista padrao */ }
-  renderProfileButton();
-}
+/* ---------------- conta / autenticacao ---------------- */
 
 function renderProfileButton() {
   const b = $('#profileBtn');
@@ -356,27 +385,162 @@ function renderProfileButton() {
 function renderProfileMenu() {
   const box = $('#profileMenu');
   if (!box) return;
-  box.innerHTML = users.map(u => `
-    <button class="${u.id === currentUser ? 'active' : ''}" onclick="setUser('${u.id}')">
-      👤 ${esc(u.name)} ${u.id === currentUser ? '✓' : ''}
-    </button>`).join('');
+  if (!me) {
+    box.innerHTML = '<button id="menuLogin">➡️ Entrar</button>';
+    return;
+  }
+  box.innerHTML = `
+    <div class="muted small" style="padding:8px 12px">Logado como <b>${esc(userName())}</b>${isAdmin() ? ' · admin' : ''}</div>
+    <button id="menuChangePass">🔑 Trocar senha</button>
+    ${isAdmin() ? '<button id="menuAdmin">⚙ Administração</button>' : ''}
+    <button id="menuLogout">🚪 Sair</button>`;
 }
 
-async function setUser(id) {
-  id = String(id);
+function showLogin(msg = '') {
+  $('#loginModal')?.classList.add('open');
+  document.body.style.overflow = 'hidden';
+  const rememberEl = $('#rememberMe');
+  if (rememberEl) rememberEl.checked = store.get('rememberMe', true);
+  if (msg) $('#loginError').textContent = msg;
+  setTimeout(() => $('#loginUser')?.focus(), 50);
+}
+
+function hideLogin() {
+  $('#loginModal')?.classList.remove('open');
+  document.body.style.overflow = '';
+  $('#loginError').textContent = '';
+}
+
+async function doLogin(e) {
+  e.preventDefault();
+  const error = $('#loginError');
+  error.textContent = '';
+  const btn = $('#loginForm button[type=submit]');
+  btn.disabled = true;
+  try {
+    await api('/api/auth/csrf', { method: 'POST' });
+    const rememberEl = $('#rememberMe');
+    const remember = rememberEl ? !!rememberEl.checked : true;
+    store.set('rememberMe', remember);
+    const d = await apiPost('/api/login', {
+      username: $('#loginUser').value.trim(),
+      password: $('#loginPass').value,
+      remember: remember
+    });
+    me = Object.assign({}, d.user, { csrf: d.csrf || csrfToken() });
+    $('#loginPass').value = '';
+    hideLogin();
+    renderProfileButton();
+    await loadState();
+    await loadLibrary();
+    render();
+    toast('Bem-vindo, ' + userName() + '!');
+  } catch (err) {
+    error.textContent = err.message || 'Não foi possível entrar.';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doLogout() {
   $('#profileMenu')?.classList.remove('open');
-  if (!users.some(u => u.id === id) || id === currentUser) return;
-  // Fecha/salva o player antes de trocar, para o tempo nao ir para o outro perfil.
-  state.saveNow?.(true);
+  // Salva ANTES do logout: depois disso o servidor recusa POSTs.
   if (state.player) state.player.pause();
+  try { await state.saveNow?.(true); } catch (e) { /* segue com o logout */ }
   if ($('#player').classList.contains('open')) closePlayer(true);
-  currentUser = id;
-  sessionStorage.setItem('lyplay:tabUser', id);
-  localStorage.setItem('lyplay:user', id);
+  try { await apiPost('/api/logout'); } catch (e) { /* encerra localmente mesmo assim */ }
+  me = null;
+  appState = { progress: {}, favorites: [] };
+  library = [];
   renderProfileButton();
-  await loadState();
-  render();
-  toast('Agora você é ' + userName());
+  showLogin('Sessão encerrada.');
+}
+
+async function changePassword() {
+  $('#profileMenu')?.classList.remove('open');
+  const current = prompt('Senha atual:');
+  if (current === null) return;
+  const next = prompt('Nova senha (mínimo de 10 caracteres):');
+  if (next === null) return;
+  try {
+    await apiPost('/api/account/password', { current, new: next });
+    me = null;
+    appState = { progress: {}, favorites: [] };
+    library = [];
+    renderProfileButton();
+    showLogin('Senha alterada. Entre novamente em todos os aparelhos.');
+  } catch (e) { toast('Erro: ' + e.message); }
+}
+
+async function openAdmin() {
+  $('#profileMenu')?.classList.remove('open');
+  $('#adminModal').classList.add('open');
+  document.body.style.overflow = 'hidden';
+  await loadAdminPanel();
+}
+
+function closeAdmin() {
+  $('#adminModal')?.classList.remove('open');
+  document.body.style.overflow = '';
+}
+
+async function loadAdminPanel() {
+  try {
+    const [status, users] = await Promise.all([
+      api('/api/admin/status'), api('/api/admin/users')]);
+    $('#adminStatus').textContent =
+      `${status.users} conta(s) · ${status.sessions} sessão(ões) · ${status.links} link(s) · ${status.items} título(s)`;
+    $('#adminUsers').innerHTML = (users.users || []).map(u => `
+      <div class="admin-user">
+        <b>${esc(u.name)}</b><span class="user-role">${u.role === 'admin' ? 'ADMIN' : 'CONVIDADO'}</span>
+        ${u.disabled ? '<span class="user-role">BLOQUEADO</span>' : ''}
+        <button class="btn" data-action="toggle" data-id="${esc(u.id)}">${u.disabled ? 'Desbloquear' : 'Bloquear'}</button>
+        <button class="btn" data-action="password" data-id="${esc(u.id)}">Nova senha</button>
+        <button class="btn" data-action="role" data-id="${esc(u.id)}">${u.role === 'admin' ? 'Tornar convidado' : 'Tornar admin'}</button>
+      </div>`).join('') || '<div class="muted">Nenhuma conta.</div>';
+  } catch (e) {
+    $('#adminUsers').textContent = 'Erro: ' + e.message;
+  }
+}
+
+async function createUser(e) {
+  e.preventDefault();
+  try {
+    await apiPost('/api/admin/users', {
+      id: $('#newUserId').value.trim(),
+      name: $('#newUserName').value.trim(),
+      password: $('#newUserPass').value,
+      role: $('#newUserRole').value
+    });
+    $('#createUserForm').reset();
+    toast('Conta criada.');
+    await loadAdminPanel();
+  } catch (err) { toast('Erro: ' + err.message); }
+}
+
+async function adminAction(e) {
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const action = btn.dataset.action;
+  try {
+    if (action === 'toggle') {
+      const users = (await api('/api/admin/users')).users || [];
+      const target = users.find(u => u.id === id);
+      await apiPost('/api/admin/users/state', { id, disabled: !target.disabled });
+    } else if (action === 'password') {
+      const password = prompt('Nova senha para ' + id + ' (mín. 10 caracteres):');
+      if (password === null) return;
+      await apiPost('/api/admin/users/password', { id, password });
+    } else if (action === 'role') {
+      const users = (await api('/api/admin/users')).users || [];
+      const target = users.find(u => u.id === id);
+      await apiPost('/api/admin/users/role', {
+        id, role: target.role === 'admin' ? 'guest' : 'admin' });
+    }
+    await loadAdminPanel();
+    toast('Usuário atualizado.');
+  } catch (err) { toast('Erro: ' + err.message); }
 }
 
 /* ---------------- meus links ---------------- */
@@ -385,7 +549,13 @@ async function openLinks() {
   $('#linksModal').classList.add('open');
   document.body.style.overflow = 'hidden';
   $('#quickLink').value = '';
-  $('#quickAddHint').textContent = 'Cole um link /detail/ e aperte Enter ou “Adicionar”. Ele entra no links.txt na hora.';
+  $('#quickAddHint').textContent = 'Cole um link /detail/ e aperte Enter ou “Adicionar”. Ele entra no catálogo compartilhado na hora.';
+  $('#linksFullEditor').classList.toggle('hide', !isAdmin());
+  if (!isAdmin()) {
+    $('#linksText').value = '';
+    setTimeout(() => $('#quickLink').focus(), 50);
+    return;
+  }
   $('#linksText').value = 'Carregando…';
   try {
     const data = await api('/api/links');
@@ -423,11 +593,16 @@ async function quickAddLink() {
   btn.disabled = true;
   btn.textContent = 'Adicionando…';
   try {
-    const data = await apiPost('/api/links', { text, append: true });
+    const data = await apiPost('/api/links/append', { links: [text] });
     input.value = '';                         // pronto para o próximo link
-    $('#linksText').value = data.links.join('\n');
-    $('#quickAddHint').textContent = `Adicionado! Agora é ${data.links.length} link(s). Pode colar o próximo.`;
-    store.set('hosts', [...new Set(data.links.map(u => new URL(u).host))]);
+    // Convidados recebem apenas a contagem/hosts: nunca os URLs brutos do links.txt.
+    if (isAdmin() && Array.isArray(data.links)) $('#linksText').value = data.links.join('\n');
+    const hosts = Array.isArray(data.hosts) ? data.hosts
+      : (Array.isArray(data.links) ? [...new Set(data.links.map(u => new URL(u).host))]
+        : store.get('hosts', []));
+    const count = Number.isInteger(data.count) ? data.count : hosts.length;
+    $('#quickAddHint').textContent = `Adicionado! Agora é ${count} link(s). Pode colar o próximo.`;
+    store.set('hosts', hosts);
     await loadLibrary(true);
     toast('Link adicionado. Biblioteca atualizada!');
     input.focus();
@@ -449,14 +624,19 @@ function toggleFav(id) {
   const favs = [...appState.favorites];
   const i = favs.indexOf(id);
   if (i >= 0) favs.splice(i, 1); else favs.push(id);
-  saveFavorites(favs);
+  saveFavorites(favs).catch(() => {
+    renderGrid();
+    toast('Não foi possível salvar o favorito.');
+  });
   renderGrid();
 }
 
 async function removeProgress(key) {
-  await removeStateEntry(key);
-  render();
-  toast('Progresso removido');
+  try {
+    await removeStateEntry(key);
+    render();
+    toast('Progresso removido');
+  } catch (e) { toast('Erro: ' + e.message); }
 }
 
 function updateNav() {
@@ -481,21 +661,21 @@ async function openDetail(id) {
   const favs = appState.favorites;
   const resume = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
   $('#detailBody').innerHTML = `
-    <div class="detail-hero" style="--bg:url('${esc(imgUrl(item.backdrop || item.cover || ''))}')">
+    <div class="detail-hero" style="--bg:url('${esc(imgUrl(item.backdrop || item.cover || '', item.host))}')">
       <div class="detail-poster">${posterHtml(item)}</div>
       <div class="detail-text">
         <span class="pill">${item.category === 'movie' ? 'FILME' : (item.anime ? 'ANIME' : 'SÉRIE')} ${item.langs?.length ? ' · ' + esc(item.langs.join(' · ')) : ''}</span>
         <h1>${esc(titleOf(item))}</h1>
         ${item.description ? `<p class="desc">${esc(item.description)}</p>` : ''}
         <div class="detail-actions">
-          <button class="btn primary" onclick="play('${esc(item.id)}', ${resume?.ep || 1}, '${esc(resume?.seasonParam || usable[0].param)}')">▶ ${resume ? 'Continuar Ep ' + resume.ep : (item.category === 'movie' ? 'Assistir filme' : 'Assistir Ep 1')}</button>
-          <button class="btn" onclick="toggleFav('${esc(item.id)}');if(currentDetailId)openDetail(currentDetailId);else renderGrid()">${favs.includes(item.id) ? '♥ Nos favoritos' : '♡ Favoritar'}</button>
+          <button class="btn primary" onclick="play('${js(item.id)}', ${resume?.ep || 1}, '${js(resume?.seasonParam || usable[0].param)}')">▶ ${resume ? 'Continuar Ep ' + resume.ep : (item.category === 'movie' ? 'Assistir filme' : 'Assistir Ep 1')}</button>
+          <button class="btn" onclick="toggleFav('${js(item.id)}');if(currentDetailId)openDetail(currentDetailId);else renderGrid()">${favs.includes(item.id) ? '♥ Nos favoritos' : '♡ Favoritar'}</button>
         </div>
         <div class="server-note">Servidor: ${esc(item.host)}</div>
       </div>
     </div>
     <div class="season-tabs">
-      ${item.category === 'movie' ? '' : usable.map(s => `<button class="st ${s.param === (resume?.seasonParam || usable[0].param) ? 'active' : ''}" onclick="loadEpisodes('${esc(item.id)}','${esc(s.param)}',this)">${esc(s.name)}</button>`).join('')}
+      ${item.category === 'movie' ? '' : usable.map(s => `<button class="st ${s.param === (resume?.seasonParam || usable[0].param) ? 'active' : ''}" onclick="loadEpisodes('${js(item.id)}','${js(s.param)}',this)">${esc(s.name)}</button>`).join('')}
     </div>
     <div class="episodes" id="episodeList"><div class="muted">Carregando episódios…</div></div>`;
   $('#detail').classList.add('open');
@@ -528,7 +708,7 @@ async function loadEpisodes(id, sp, btn) {
     list.innerHTML = shown.map(e => {
       const p = pctForKey(progressKey(item.id, sp, e.number));
       const done = p && p.time > 5 && p.duration ? Math.min(100, Math.round(p.time / p.duration * 100)) : 0;
-      return `<button class="ep ${p && done >= 95 ? 'watched' : ''}" onclick="play('${esc(item.id)}',${e.number},'${esc(sp)}')">
+      return `<button class="ep ${p && done >= 95 ? 'watched' : ''}" onclick="play('${js(item.id)}',${e.number},'${js(sp)}')">
         <span class="epnum">${e.number}</span>
         <span class="eptitle">${esc(e.title || 'Episódio ' + e.number)}</span>
         ${done ? `<span class="epbar"><i style="width:${done}%"></i></span><span class="eppct">${done}%</span>` : ''}
@@ -597,7 +777,7 @@ async function play(id, ep, sp) {
     syncPlayerLayout();
     await v.play().catch(() => {});
   } catch (e) {
-    $('#videoWrap').innerHTML = `<div class="empty">Não foi possível carregar: ${esc(e.message)}<br><button class="btn" onclick="play('${esc(item.id)}',${ep},'${esc(sp)}')">Tentar novamente</button></div>`;
+    $('#videoWrap').innerHTML = `<div class="empty">Não foi possível carregar: ${esc(e.message)}<br><button class="btn" onclick="play('${js(item.id)}',${ep},'${js(sp)}')">Tentar novamente</button></div>`;
   }
 }
 
@@ -609,8 +789,8 @@ function syncPlayerLayout() {
 
 function saveWatched() {
   const v = state.player;
-  if (!state.item || !v || !isFinite(v.duration) || v.duration < 1) return;
-  saveProgressEntry(progressKey(state.item.id, state.seasonParam, state.ep), {
+  if (!state.item || !v || !isFinite(v.duration) || v.duration < 1) return Promise.resolve();
+  return saveProgressEntry(progressKey(state.item.id, state.seasonParam, state.ep), {
     itemId: state.item.id, parentId: state.item.parentId || null,
     seasonParam: state.seasonParam, ep: state.ep,
     time: v.duration, duration: v.duration, updated: Date.now(),
@@ -618,7 +798,7 @@ function saveWatched() {
   });
 }
 
-function goEpisode(delta) {
+async function goEpisode(delta) {
   if (!state.item || !$('#player').classList.contains('open')) return;
   const ep = Number(state.ep) + delta;
   let targetEp = ep, targetSp = state.seasonParam;
@@ -631,13 +811,16 @@ function goEpisode(delta) {
     targetSp = other.param;
     targetEp = delta > 0 ? 1 : (Number(other.episodes) || 1);
   }
-  if (delta > 0) saveWatched(); else state.saveNow?.(true);
+  try {
+    if (delta > 0) await saveWatched();
+    else if (state.saveNow) await state.saveNow(true);
+  } catch (e) { /* continua: o pior e perder o ultimo segundo de progresso */ }
   toast(delta > 0 ? 'Próximo episódio…' : 'Episódio anterior');
-  play(state.item.id, targetEp, targetSp);
+  await play(state.item.id, targetEp, targetSp);
 }
 
-function nextEpisode() { goEpisode(1); }
-function prevEpisode() { goEpisode(-1); }
+function nextEpisode() { return goEpisode(1); }
+function prevEpisode() { return goEpisode(-1); }
 
 /* Botao dentro da area do video: aparece so nos ultimos 60 segundos. */
 function setupFloatingNext(v) {
@@ -664,6 +847,8 @@ function toggleFullscreen() {
 }
 
 function setupSubtitles(v) {
+  // Troca de qualidade recria as tracks: remove as antigas antes de readicionar.
+  v.querySelectorAll('track').forEach(t => t.remove());
   state.subtitles.forEach(s => {
     const track = document.createElement('track');
     track.kind = 'subtitles';
@@ -672,14 +857,23 @@ function setupSubtitles(v) {
     track.src = '/media?url=' + encodeURIComponent(s.url) + '&host=' + encodeURIComponent(state.item.host);
     v.appendChild(track);
   });
-  v.addEventListener('loadedmetadata', () => {
-    [...v.textTracks].forEach(t => t.mode = 'disabled');
-    const pref = store.get('subtitle', '');
-    if (pref) {
-      const t = [...v.textTracks].find(t => t.label === pref || t.language === pref);
-      if (t) { t.mode = 'showing'; state.subtitle = pref; }
-    }
-  });
+  if (state.subtitleHandler) v.removeEventListener('loadedmetadata', state.subtitleHandler);
+  state.subtitleHandler = () => applySubtitlePreference(v);
+  v.addEventListener('loadedmetadata', state.subtitleHandler);
+  applySubtitlePreference(v);
+}
+
+function applySubtitlePreference(v) {
+  const pref = store.get('subtitle', null);
+  // Sem escolha explicita, PT ja comeca ligado quando existe legenda PT.
+  const wanted = pref === null
+    ? (state.subtitles.find(s => s.lang === 'pt')?.label || '')
+    : pref;
+  [...v.textTracks].forEach(t => { t.mode = 'disabled'; });
+  if (wanted) {
+    const t = [...v.textTracks].find(t => t.label === wanted || t.language === wanted);
+    if (t) { t.mode = 'showing'; state.subtitle = wanted; }
+  }
 }
 
 function setupProgress(v) {
@@ -696,12 +890,12 @@ function setupProgress(v) {
     const now = Date.now();
     if (!force && now - state.lastSaved < 4000) return;
     state.lastSaved = now;
-    saveProgressEntry(key, entry());
+    return saveProgressEntry(key, entry());
   };
   state.saveNow = save;
-  v.addEventListener('timeupdate', () => save());
-  v.addEventListener('pause', () => save(true));
-  v.addEventListener('seeked', () => save(true));
+  v.addEventListener('timeupdate', () => save().catch(() => {}));
+  v.addEventListener('pause', () => save(true).catch(() => {}));
+  v.addEventListener('seeked', () => save(true).catch(() => {}));
   // sendBeacon funciona mesmo quando a aba fecha (fetch normal pode ser cancelado)
   const bye = () => {
     if (v && isFinite(v.duration) && v.duration >= 1) {
@@ -714,16 +908,36 @@ function setupProgress(v) {
   document.removeEventListener('visibilitychange', state.visHandler);
   state.visHandler = () => { if (document.hidden) bye(); };
   document.addEventListener('visibilitychange', state.visHandler);
-  $('#player').addEventListener('click', e => { if (e.target.id === 'player') closePlayer(true); });
+  const playerClick = e => { if (e.target.id === 'player') closePlayer(false); };
+  if (state.playerClickHandler) {
+    $('#player').removeEventListener('click', state.playerClickHandler);
+  }
+  state.playerClickHandler = playerClick;
+  $('#player').addEventListener('click', playerClick);
 }
 
 function closePlayer(saveOnly = false) {
-  state.saveNow?.(true);
-  if (!saveOnly && state.player) {
+  if (!saveOnly && state.saveNow) state.saveNow(true).catch(() => {});
+  if (state.player) {
     state.player.pause();
     state.player.src = '';
     state.player.load();
   }
+  // Remove os listeners para nao acumular um por episodio assistido.
+  window.removeEventListener('beforeunload', state.unloadHandler);
+  document.removeEventListener('visibilitychange', state.visHandler);
+  if (state.playerClickHandler) {
+    $('#player').removeEventListener('click', state.playerClickHandler);
+  }
+  if (state.player && state.subtitleHandler) {
+    state.player.removeEventListener('loadedmetadata', state.subtitleHandler);
+  }
+  state.unloadHandler = null;
+  state.visHandler = null;
+  state.playerClickHandler = null;
+  state.subtitleHandler = null;
+  state.saveNow = null;
+  state.player = null;
   $('#player').classList.remove('open');
   document.body.style.overflow = '';
   renderContinue();
@@ -745,14 +959,16 @@ function setQuality(val) {
   state.quality = val;
   store.set('quality', val);
   v.src = '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === val).url) + '&host=' + encodeURIComponent(state.item.host);
+  setupSubtitles(v);  // <track> some ao trocar a fonte: readiciona e reaplica PT.
   v.addEventListener('loadedmetadata', () => { v.currentTime = at; if (playing) v.play(); }, { once: true });
   toast('Qualidade: ' + val);
 }
 
 function setSubtitle(val) {
   state.subtitle = val;
-  if (val) store.set('subtitle', val); else localStorage.removeItem('lyplay:subtitle');
-  if (state.player) [...state.player.textTracks].forEach(t => t.mode = (t.label === val && val) ? 'showing' : 'disabled');
+  // '' e uma escolha explicita ("Desligadas"), nao volta a ligar PT sozinho.
+  store.set('subtitle', val);
+  if (state.player) applySubtitlePreference(state.player);
 }
 
 function renderPlayerList() {
@@ -765,7 +981,7 @@ function renderPlayerList() {
       </select>
       <label class="autonext"><input type="checkbox" id="autoNext" onchange="store.set('autoNext',this.checked)" checked> autopróximo</label>
     </div>
-    <div class="episodes side">${state.episodes.map(e => `<button class="ep ${e.number === state.ep ? 'active' : ''} ${pctForKey(progressKey(state.item.id, state.seasonParam, e.number)) ? 'watched' : ''}" onclick="play('${esc(state.item.id)}',${e.number},'${esc(state.seasonParam)}')">
+    <div class="episodes side">${state.episodes.map(e => `<button class="ep ${e.number === state.ep ? 'active' : ''} ${pctForKey(progressKey(state.item.id, state.seasonParam, e.number)) ? 'watched' : ''}" onclick="play('${js(state.item.id)}',${e.number},'${js(state.seasonParam)}')">
         <span class="epnum">${e.number}</span><span class="eptitle">${esc(e.title || 'Episódio ' + e.number)}</span><span class="epplay">▶</span>
       </button>`).join('')}</div>`;
   const cb = $('#autoNext');
@@ -782,146 +998,6 @@ async function switchSeason(sp) {
   renderPlayerList();
 }
 
-/* ---------------- transmitir para TV ---------------- */
-
-let castList = [];
-let castNetwork = null;
-let castingDevice = null;
-
-async function openCast() {
-  $('#castModal').classList.add('open');
-  await loadNetwork();
-  await loadCastDevices(false);
-}
-
-function closeCast() {
-  $('#castModal').classList.remove('open');
-}
-
-async function loadNetwork() {
-  try {
-    castNetwork = await api('/api/network');
-    $('#lanUrl').textContent = castNetwork.url;
-  } catch (e) { $('#lanUrl').textContent = 'localhost:' + location.port; }
-}
-
-async function loadCastDevices(refresh) {
-  const box = $('#castDevices');
-  box.innerHTML = '<div class="muted">Procurando aparelhos na rede…</div>';
-  try {
-    const data = await api('/api/devices' + (refresh ? '?refresh=1' : ''));
-    castList = data.devices || [];
-    if (!castList.length) {
-      box.innerHTML = `<div class="empty small">Nenhuma TV encontrada agora.<br>Verifique se a TV está na mesma Wi-Fi e se o DLNA/UPnP está ligado.<br>Você também pode usar o endereço do navegador abaixo.</div>`;
-      await updateCastOwner();
-      return;
-    }
-    box.innerHTML = castList.map((d, i) => `<button class="castdevice ${castingDevice === d.location ? 'on' : ''}" onclick="castToDevice(${i})">
-      <span class="casticon">📺</span>
-      <span><b>${esc(d.name)}</b><small>${esc(d.model || d.location)}</small></span>
-      <span class="castgo">▶</span>
-    </button>`).join('');
-  } catch (e) {
-    box.innerHTML = `<div class="empty small">Erro ao procurar: ${esc(e.message)}</div>`;
-  }
-  await updateCastOwner();
-}
-
-async function updateCastOwner() {
-  const box = $('#castOwner');
-  if (!box) return;
-  const dev = castingDevice || castList[0]?.location;
-  if (!dev) { box.textContent = ''; return; }
-  try {
-    const o = await api('/api/tv/owner?device=' + encodeURIComponent(dev));
-    box.innerHTML = o.owner
-      ? `📺 TV ocupada por <b>${esc(o.name || userName(o.owner))}</b>`
-      : `Transmitindo como <b>${esc(userName())}</b>`;
-  } catch (e) { box.textContent = ''; }
-}
-
-async function castToDevice(indexOrManual) {
-  const device = typeof indexOrManual === 'number'
-    ? castList[indexOrManual]?.location : indexOrManual;
-  if (!device || !state.player) { toast('Nenhum aparelho ou vídeo selecionado'); return; }
-  const box = $('#castDevices');
-  try {
-    if (!state.item) throw new Error('Abra um episódio antes de transmitir');
-    // TVs nao tocam HLS: o servidor converte para MP4 e guarda em cache.
-    let info = await apiPost('/api/tv/prepare', {
-      host: state.item.host, param: state.seasonParam, ep: state.ep,
-      movie: state.item.category === 'movie', quality: state.quality || '720p'
-    });
-    if (info.error) throw new Error(info.error);
-    while (info.status === 'preparing') {
-      box.innerHTML = `<div class="muted">Preparando o vídeo para a TV… ${info.progress || 0}%</div>`;
-      await new Promise(r => setTimeout(r, 1500));
-      info = await api('/api/tv/status?key=' + encodeURIComponent(info.key));
-      if (info.error) throw new Error(info.error);
-    }
-    if (info.status !== 'ready') throw new Error('Não foi possível preparar o vídeo');
-    box.innerHTML = '<div class="muted">Mandando para a TV…</div>';
-    const url = (castNetwork?.url || location.origin) + info.url;
-    const castBody = { device, url, title: $('#playerTitle').textContent || 'LYPlay' };
-    let r;
-    try {
-      r = await apiPost('/api/cast', castBody);
-    } catch (e) {
-      if (!e.owner) throw e;
-      if (!confirm(`A TV está com ${e.name || userName(e.owner)}. Assumir a transmissão?`)) throw e;
-      r = await apiPost('/api/cast', { ...castBody, takeover: true });
-    }
-    castingDevice = device;
-    state.player.pause();
-    const nome = r.device?.name || 'a TV';
-    if (store.get('autoNext', true) && state.item.category !== 'movie') {
-      await apiPost('/api/tv/autonext/start', {
-        device, takeover: true, host: state.item.host, param: state.seasonParam,
-        ep: state.ep, movie: false, quality: state.quality || '720p',
-        seasons: state.seasons || [], itemId: state.item.id,
-        baseTitle: titleOf(state.item)
-      }).catch(() => {});
-      toast('Transmitindo como ' + userName() + ' para ' + nome + ' · próximo automático ligado');
-    } else {
-      toast('Transmitindo como ' + userName() + ' para ' + nome + ' em MP4');
-    }
-    await loadCastDevices(false);
-  } catch (e) {
-    if (e.owner) toast('A TV está com ' + (e.name || userName(e.owner)));
-    else toast('Não deu para transmitir: ' + e.message);
-    if (castList.length) await loadCastDevices(false);
-  }
-}
-
-async function stopCasting() {
-  if (!castingDevice) { toast('Nenhuma transmissão ativa'); return; }
-  try {
-    await apiPost('/api/tv/autonext/stop', { device: castingDevice, user: currentUser });
-    await apiPost('/api/cast/stop', { device: castingDevice, user: currentUser });
-    castingDevice = null;
-    toast('Transmissão parada');
-    await loadCastDevices(false);
-  } catch (e) {
-    if (e.owner) toast('A TV está com ' + (e.name || userName(e.owner)));
-    else toast('Erro: ' + e.message);
-  }
-}
-
-async function copyLan() {
-  const url = $('#lanUrl').textContent;
-  try {
-    await navigator.clipboard.writeText(url);
-    toast('Endereço copiado!');
-  } catch {
-    const t = document.createElement('textarea');
-    t.value = url; document.body.appendChild(t); t.select();
-    document.execCommand('copy'); t.remove();
-    toast('Endereço copiado!');
-  }
-}
-
-/* ---------------- eventos ---------------- */
-
 let toastTimer;
 function toast(msg) {
   const t = $('#toast');
@@ -931,6 +1007,25 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
+/* Sessao vem do cookie HttpOnly: bootstrap decide se mostra login ou biblioteca. */
+async function bootstrap() {
+  try {
+    const d = await api('/api/auth/me');
+    me = Object.assign({}, d.user, { csrf: d.csrf || csrfToken() });
+  } catch (e) {
+    me = null;
+  }
+  renderProfileButton();
+  if (!me) {
+    $('#loading').textContent = 'Entre na sua conta para carregar a biblioteca.';
+    showLogin();
+    return;
+  }
+  hideLogin();
+  await loadState();
+  await loadLibrary();
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   renderProfileButton();
   $('#profileBtn').onclick = e => {
@@ -938,9 +1033,22 @@ document.addEventListener('DOMContentLoaded', () => {
     renderProfileMenu();
     $('#profileMenu').classList.toggle('open');
   };
+  $('#profileMenu').addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    $('#profileMenu').classList.remove('open');
+    if (b.id === 'menuLogin') showLogin();
+    if (b.id === 'menuChangePass') changePassword();
+    if (b.id === 'menuAdmin') openAdmin();
+    if (b.id === 'menuLogout') doLogout();
+  });
   document.addEventListener('click', e => {
     if (!e.target.closest('.profile-wrap')) $('#profileMenu').classList.remove('open');
   });
+  $('#loginForm').addEventListener('submit', doLogin);
+  $('#closeAdmin').onclick = closeAdmin;
+  $('#createUserForm').addEventListener('submit', createUser);
+  $('#adminUsers').addEventListener('click', adminAction);
   $$('.tab').forEach(b => b.onclick = () => {
     if ($('#detail').classList.contains('open')) closeDetail();
     ui.tab = b.dataset.tab; renderGrid(); updateNav();
@@ -973,19 +1081,26 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#prevEp').onclick = prevEpisode;
   $('#nextEp').onclick = nextEpisode;
   $('#fullscreenBtn').onclick = toggleFullscreen;
-  window.addEventListener('resize', syncPlayerLayout);
-  syncPlayerLayout();
+  let layoutResizeTimer;
+  window.addEventListener('resize', () => {
+    syncPlayerLayout();
+    // Reavalia a largura apenas sem escolha manual: orientacao/resize nunca
+    // apagam a preferencia que o usuario definiu neste navegador.
+    if (window.LYPlayLayout && window.LYPlayLayout.read()) return;
+    clearTimeout(layoutResizeTimer);
+    layoutResizeTimer = setTimeout(applyLayout, 120);
+  });
+  window.addEventListener('orientationchange', () => {
+    if (window.LYPlayLayout && window.LYPlayLayout.read()) return;
+    setTimeout(applyLayout, 200);
+  });
+  applyLayout();
   $('#qualitySel').onchange = e => setQuality(e.target.value);
   $('#subSel').onchange = e => setSubtitle(e.target.value);
-  $('#castBtn').onclick = openCast;
-  $('#closeCast').onclick = closeCast;
-  $('#refreshCast').onclick = () => loadCastDevices(true);
-  $('#stopCast').onclick = stopCasting;
-  $('#castManualBtn').onclick = () => castToDevice($('#castManual').value.trim());
-  $('#copyLan').onclick = copyLan;
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      if ($('#castModal').classList.contains('open')) closeCast();
+      // O modal de login e obrigatorio: nao fecha com Esc.
+      if ($('#adminModal').classList.contains('open')) closeAdmin();
       else if ($('#player').classList.contains('open')) closePlayer(false);
       else if ($('#linksModal').classList.contains('open')) closeLinks();
       else if ($('#detail').classList.contains('open')) closeDetail();
@@ -999,5 +1114,5 @@ document.addEventListener('DOMContentLoaded', () => {
     if (e.key === 'f' || e.key === 'F') { toggleFullscreen(); e.preventDefault(); }
     if (e.key === ' ') { state.player.paused ? state.player.play() : state.player.pause(); e.preventDefault(); }
   });
-  loadUsers().finally(() => loadState().finally(loadLibrary));
+  bootstrap();
 });
