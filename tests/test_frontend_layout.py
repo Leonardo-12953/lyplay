@@ -78,6 +78,28 @@ class ResponsividadeTests(unittest.TestCase):
         limites = [int(n) for n in re.findall(r"w < (\d+)", HTML)]
         self.assertEqual(limites, [720, 1024])
 
+    def test_js_nao_usa_sintaxe_que_quebra_navegador_de_tv(self):
+        # Tizen 2019 (M63) e webOS 2020 (M68) nao entendem optional chaining,
+        # nullish coalescing nem catch sem binding: o script inteiro morre e o
+        # player nunca abre. `padStart`/`Object.entries` tambem faltam em TVs 2018.
+        for proibido in ("?.", "??", "catch {", "padStart",
+                         "Object.entries(", "Object.values("):
+            self.assertNotIn(proibido, JS)
+
+    def test_hlsjs_e_carregado_antes_do_app(self):
+        self.assertTrue((ROOT / "static" / "hls.min.js").is_file())
+        self.assertIn('src="/hls.min.js"', HTML)
+        self.assertIn("'/app.js'", HTML)
+        self.assertIn("'/app.compat.js'", HTML)
+        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js'"))
+
+    def test_build_compat_para_tv_antiga_esta_presente(self):
+        compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
+        # async/await e a unica sintaxe que ainda quebraria Chromium 53.
+        self.assertNotRegex(compat, r"\basync function\b")
+        self.assertNotRegex(compat, r"\bawait\b")
+        self.assertIn("__async", compat)
+
     def test_mobile_profile_menu_ancorado_a_direita(self):
         self.assertIn(
             'html[data-layout="mobile"] .profile-wrap { margin-left: auto; }', CSS)

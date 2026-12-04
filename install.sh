@@ -20,10 +20,14 @@ mkdir -p "$DEST/static" "$DEST/state"
 
 # --- codigo da aplicacao (sempre atualizado) ---
 cp -f "$SRC/server.py" "$SRC/auth.py" "$SRC/netguard.py" "$SRC/storage.py" \
+      "$SRC/bytecache.py" "$SRC/diagnostics.py" \
       "$SRC/wsgi.py" "$SRC/requirements.txt" "$SRC/.env.example" \
       "$SRC/README.md" "$SRC/VERSION" "$SRC/start.sh" "$SRC/install.sh" \
       "$SRC/install_autostart.sh" "$DEST/"
-cp -f "$SRC/static/app.js" "$SRC/static/index.html" "$SRC/static/style.css" "$DEST/static/"
+cp -f "$SRC/static/app.js" "$SRC/static/app.compat.js" \
+      "$SRC/static/hls.min.js" "$SRC/static/hls.LICENSE.txt" \
+      "$SRC/static/favicon.ico" "$SRC/static/favicon.png" \
+      "$SRC/static/index.html" "$SRC/static/style.css" "$DEST/static/"
 chmod +x "$DEST/start.sh" "$DEST/install.sh" "$DEST/install_autostart.sh" 2>/dev/null || true
 
 # --- dados do usuario (nunca sobrescritos) ---

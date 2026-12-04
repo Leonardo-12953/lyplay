@@ -15,8 +15,15 @@ FILES=(
   auth.py
   netguard.py
   storage.py
+  bytecache.py
+  diagnostics.py
   wsgi.py
   static/app.js
+  static/app.compat.js
+  static/hls.min.js
+  static/hls.LICENSE.txt
+  static/favicon.ico
+  static/favicon.png
   static/index.html
   static/style.css
   README.md

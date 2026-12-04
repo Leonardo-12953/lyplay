@@ -889,14 +889,42 @@ def serve_media(handler, url, host):
             if new_ctype not in MEDIA_TYPES:
                 raise ValueError("Tipo de midia nao permitido")
             ctype = new_ctype
-    handler.send_response(200)
+    # Segmentos e MP4 precisam de Range: varias TVs (e o seek do navegador)
+    # pedem bytes especificos e recusam a reproducao quando so existe 200.
+    size = len(data)
+    start, end, status = 0, size - 1, 200
+    rng = handler.headers.get("Range") if not is_playlist else None
+    if rng:
+        m = re.match(r"bytes=(\d*)-(\d*)", rng)
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), size - 1)
+            else:
+                # bytes=-N: os N ultimos bytes
+                start = max(0, size - int(m.group(2)))
+            if start >= size or end < start:
+                handler.send_response(416)
+                handler.send_header("Content-Range", f"bytes */{size}")
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+            status = 206
+
+    payload = data[start:end + 1] if status == 206 else data
+    handler.send_response(status)
     handler.send_header("Content-Type", ctype)
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Cache-Control", "public, max-age=60")
-    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Content-Length", str(len(payload)))
+    if not is_playlist:
+        handler.send_header("Accept-Ranges", "bytes")
+    if status == 206:
+        handler.send_header("Content-Range", f"bytes {start}-{end}/{size}")
     handler.end_headers()
     if handler.command != "HEAD":
-        handler.wfile.write(data)
+        handler.wfile.write(payload)
 
 
 def serve_image(handler, raw_url, source_host=""):
@@ -941,7 +969,7 @@ def serve_image(handler, raw_url, source_host=""):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LYPlay/1.1.0"
+    server_version = "LYPlay/1.2.0"
     timeout = IDLE_TIMEOUT
 
     def log_message(self, fmt, *args):

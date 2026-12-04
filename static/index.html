@@ -197,6 +197,15 @@
   </div>
 
   <div id="toast"></div>
-  <script src="/app.js"></script>
+  <!-- hls.js: TVs/navegadores antigos nao tocam .m3u8 direto no <video>. -->
+  <script src="/hls.min.js"></script>
+  <script>
+  /* TV antiga (Chromium < 55) nao entende async/await: usa a versao transpilada. */
+  (function () {
+    var legacy = false;
+    try { new Function('return async function(){};'); } catch (e) { legacy = true; }
+    document.write('<script src="' + (legacy ? '/app.compat.js' : '/app.js') + '"><\/script>');
+  })();
+  </script>
 </body>
 </html>

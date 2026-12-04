@@ -1,10 +1,11 @@
 # LYPlay
 
-**Versão v1.1.0 — edição privada (hospedagem em VPS)**
+**Versão v1.2.0 — edição privada (hospedagem em VPS)**
 
 App web para assistir animes, séries e filmes **sem anúncio**, usando os sites do
-`links.txt` como origem dos vídeos. O player continua sendo HLS direto no navegador;
-**não há DLNA/UPnP e o FFmpeg não é necessário**.
+`links.txt` como origem dos vídeos. O player usa HLS no navegador, com **hls.js
+local** quando o aparelho não toca `.m3u8` direto no `<video>`; **não há DLNA/UPnP
+e o FFmpeg não é necessário**.
 
 Diferente da versão local antiga, esta edição exige login: identidade vem somente da
 sessão (cookie HttpOnly), com perfis **administrador** e **convidado**. Progresso,
@@ -390,6 +391,13 @@ reverso, os cabeçalhos `X-Forwarded-*`, `proxy_buffering off` e os timeouts de
 - **📱 Celular / 🖥 Desktop** alterna o layout e salva a escolha neste navegador.
 - Player HLS com qualidades, legendas, ⏮/⏭, próximo automático, tela cheia e atalhos
   (Espaço, ←/→, N, P, F, Esc).
+- Compatível com TVs e navegadores antigos: o frontend evita sintaxe moderna
+  (`?.`, `??`, `catch {}`), há uma versão transpilada `static/app.compat.js`
+  para Chromium 53+ (TVs LG 2018/2019) e o player usa **hls.js** local
+  (`static/hls.min.js`, Apache-2.0) quando o aparelho não toca `.m3u8` direto no
+  `<video>`. O proxy `/media` também aceita `Range`, necessário para TVs e para
+  adiantar/voltar. Ao editar `static/app.js`, regenere a versão antiga com:
+  `npx esbuild static/app.js --target=chrome53 --outfile=static/app.compat.js`.
 - “Continuar assistindo” sincroniza o minuto exato entre aparelhos da mesma conta.
 
 ### Layout e dispositivos
