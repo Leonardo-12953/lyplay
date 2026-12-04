@@ -91,6 +91,8 @@ def application(environ, start_response):
             shim.do_POST()
         elif shim.command in ("GET", "HEAD"):
             shim.do_GET()
+        elif shim.command == "OPTIONS":
+            shim.do_OPTIONS()
         else:
             shim.text("Metodo nao permitido", "text/plain", 405)
     except Exception as exc:  # nunca devolver traceback/informacao interna

@@ -100,6 +100,25 @@ class ResponsividadeTests(unittest.TestCase):
         self.assertNotRegex(compat, r"\bawait\b")
         self.assertIn("__async", compat)
 
+    def test_google_cast_oficial_esta_integrado_ao_player(self):
+        # SDK oficial do Google Cast, carregado sem bloquear o player.
+        self.assertIn("cast_sender.js?loadCastFramework=1", HTML)
+        self.assertIn("__onGCastApiAvailable", HTML)
+        self.assertIn('id="castBtn"', HTML)
+        self.assertIn('id="castModal"', HTML)
+        self.assertIn('id="castBtn" title="Transmitir para Chromecast" hidden', HTML)
+        for trecho in (
+            "window.chrome.cast.initialize",
+            "window.chrome.cast.requestSession",
+            "chrome.cast.media.LoadRequest",
+            "CC1AD845",
+            "/api/cast/prepare",
+            "castSeekBy",
+            "castToggle",
+        ):
+            self.assertIn(trecho, JS)
+        self.assertIn("html[data-layout=\"mobile\"] .cast-controls .btn", CSS)
+
     def test_mobile_profile_menu_ancorado_a_direita(self):
         self.assertIn(
             'html[data-layout="mobile"] .profile-wrap { margin-left: auto; }', CSS)

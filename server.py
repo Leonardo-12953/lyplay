@@ -127,7 +127,7 @@ def redact(text) -> str:
     """Nunca escrever URLs dos links, tokens de m3u8 ou CSRF nos logs."""
     s = str(text)
     s = re.sub(r'https?://[^\s<>"\')\]]+', '[link-redacted]', s)
-    s = re.sub(r'(?i)([?&](?:url|csrf|token)[^=]*=)[^&\s]+', r'\1[redacted]', s)
+    s = re.sub(r'(?i)([?&](?:url|csrf|token|cast)[^=]*=)[^&\s]+', r'\1[redacted]', s)
     s = re.sub(r'(?i)(hdntl=)[^&\s]+', r'\1[redacted]', s)
     return s[:500]
 
@@ -805,17 +805,35 @@ def _fetch_asset(target, host, timeout=30):
     return netguard.get(target, timeout=timeout, headers=_asset_headers(host), purpose="asset")
 
 
-def _proxied(url, host):
+def _proxied(url, host, cast_token=""):
     """Reescreve um segmento para /media; descarta destinos nao permitidos."""
     try:
         safe = netguard.url_string(netguard.validate_url(url, "asset", resolve=False))
     except ValueError:
         return None
-    return ("/media?url=" + urllib.parse.quote(safe, safe="")
-            + "&host=" + urllib.parse.quote(host, safe=""))
+    out = ("/media?url=" + urllib.parse.quote(safe, safe="")
+           + "&host=" + urllib.parse.quote(host, safe=""))
+    if cast_token:
+        out += "&cast=" + urllib.parse.quote(cast_token, safe="")
+    return out
 
 
-def serve_media(handler, url, host):
+def _cast_content_type(url):
+    """Tipo informado ao receptor do Chromecast (Default Media Receiver)."""
+    path = urllib.parse.urlsplit(url).path.lower()
+    if ".m3u8" in path or "mpegurl" in path:
+        return "application/x-mpegURL"
+    if path.endswith(".mpd"):
+        return "application/dash+xml"
+    if path.endswith(".webm"):
+        return "video/webm"
+    if path.endswith(".mp4") or path.endswith(".m4v"):
+        return "video/mp4"
+    # As fontes do LYPlay sao HLS; sem extensao reconhecivel, esse e o padrao.
+    return "application/x-mpegURL"
+
+
+def serve_media(handler, url, host, cast_token=""):
     """Proxy de m3u8/segmentos/legendas com validacao de destino em cada salto."""
     _rate(handler, "media:", 900)
     host = netguard.validate_host(host, "source")
@@ -851,12 +869,12 @@ def serve_media(handler, url, host):
             if line.startswith("#"):
                 if "URI=" in line:
                     def replace_uri(m):
-                        proxied = _proxied(abs_url(base, m.group(1)), host)
+                        proxied = _proxied(abs_url(base, m.group(1)), host, cast_token)
                         return 'URI="' + (proxied or m.group(1)) + '"'
                     line = re.sub(r'URI="([^"]+)"', replace_uri, line)
                 out.append(line)
             elif line.strip():
-                proxied = _proxied(abs_url(base, line.strip()), host)
+                proxied = _proxied(abs_url(base, line.strip()), host, cast_token)
                 if not proxied:
                     continue
                 seg = abs_url(base, line.strip())
@@ -907,6 +925,7 @@ def serve_media(handler, url, host):
             if start >= size or end < start:
                 handler.send_response(416)
                 handler.send_header("Content-Range", f"bytes */{size}")
+                handler.send_header("Access-Control-Allow-Origin", "*")
                 handler.send_header("Content-Length", "0")
                 handler.end_headers()
                 return
@@ -916,6 +935,12 @@ def serve_media(handler, url, host):
     handler.send_response(status)
     handler.send_header("Content-Type", ctype)
     handler.send_header("X-Content-Type-Options", "nosniff")
+    # O Chromecast busca HLS/manifestos por CORS, fora da origem do LYPlay.
+    # O acesso continua protegido pelo token de midia ou pela sessao.
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Headers", "Range")
+    handler.send_header("Access-Control-Expose-Headers",
+                        "Content-Length, Content-Range, Accept-Ranges")
     handler.send_header("Cache-Control", "public, max-age=60")
     handler.send_header("Content-Length", str(len(payload)))
     if not is_playlist:
@@ -969,7 +994,7 @@ def serve_image(handler, raw_url, source_host=""):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LYPlay/1.2.0"
+    server_version = "LYPlay/1.2.1"
     timeout = IDLE_TIMEOUT
 
     def log_message(self, fmt, *args):
@@ -1018,6 +1043,21 @@ class Handler(BaseHTTPRequestHandler):
         if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype += "; charset=utf-8"
         self.text(f.read_bytes(), ctype, cache=0)
+
+    def do_OPTIONS(self):
+        # Preflight de CORS para o Chromecast buscar playlists/segmentos.
+        if urllib.parse.urlparse(self.path).path == "/media":
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Range")
+            self.send_header("Access-Control-Max-Age", "86400")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_HEAD(self):
         self.do_GET()
@@ -1124,6 +1164,31 @@ class Handler(BaseHTTPRequestHandler):
                     return self.deny(429, "Muitas requisicoes")
                 return self.json(update_state(body, uid))
 
+            if path == "/api/cast/prepare":
+                if not auth.rate_limit("cast:" + session["sid"][:16], 30, 60):
+                    return self.deny(429, "Muitas requisicoes")
+                host = netguard.validate_host(body.get("host"), "source")
+                param = safe_param(body.get("param"))
+                ep = max(1, min(10000, int(body.get("ep") or 1)))
+                is_movie = bool(body.get("movie"))
+                quality = str(body.get("quality") or "")[:40]
+                data = build_episode(host, param, ep, is_movie)
+                sources = data.get("sources") or []
+                if not sources:
+                    raise ValueError("Nenhuma fonte de video encontrada")
+                source = sources[0]
+                for item in sources:
+                    if item.get("label") == quality:
+                        source = item
+                        break
+                token = auth.create_cast_token(uid)
+                return self.json({
+                    "ok": True,
+                    "url": _proxied(source["url"], host, token),
+                    "contentType": _cast_content_type(source["url"]),
+                    "label": source.get("label") or "auto",
+                })
+
             if path == "/api/links/append":
                 urls = body.get("links")
                 if urls is None:
@@ -1174,8 +1239,16 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         q = urllib.parse.parse_qs(parsed.query)
         session = None
-        # /image e /media tambem sao privados: o navegador so os chama com sessao.
-        if path.startswith("/api/") or path in ("/image", "/media"):
+        # /image e /media tambem sao privados. O Chromecast nao tem o cookie de
+        # sessao, entao /media aceita um token de midia assinado e de curta
+        # duracao. O token NAO abre /api/* nem /image.
+        cast_token = str((q.get("cast") or [""])[0])
+        cast_ok = bool(cast_token) and bool(auth.verify_cast_token(cast_token))
+        if path == "/media":
+            session = auth.current_session(self)
+            if not session and not cast_ok:
+                return self.deny(401, "Entre na sua conta")
+        elif path.startswith("/api/") or path == "/image":
             session = auth.current_session(self)
             if not session:
                 return self.deny(401, "Entre na sua conta")
@@ -1248,7 +1321,7 @@ class Handler(BaseHTTPRequestHandler):
                 # parse_qs nao converte '+' em espaco: usa %20 no lugar.
                 url = str((q.get("url") or [""])[0]).replace(" ", "%20")
                 host = (q.get("host") or [""])[0] or urllib.parse.urlparse(url).netloc
-                return serve_media(self, url, host)
+                return serve_media(self, url, host, cast_token if cast_ok else "")
             return self.static_file(path)
         except ValueError as e:
             return self.deny(400, redact(str(e))[:200])

@@ -2,6 +2,7 @@
 links.txt
 users.json
 sessions.json
+cast_secret
 state/
 state.json
 backups/

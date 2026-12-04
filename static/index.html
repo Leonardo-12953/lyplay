@@ -128,6 +128,7 @@
       <div class="t"><b id="playerTitle"></b><small id="playerSub"></small></div>
       <button class="iconbtn" id="prevEp" title="Episódio anterior (P)">⏮</button>
       <button class="iconbtn" id="nextEp" title="Próximo episódio / pular créditos (N)">⏭</button>
+      <button class="iconbtn" id="castBtn" title="Transmitir para Chromecast" hidden>📺 Cast</button>
       <button class="iconbtn" id="fullscreenBtn" title="Tela cheia (F)">⛶</button>
       <select id="qualitySel" title="Qualidade" onchange="setQuality(this.value)"></select>
       <select id="subSel" title="Legendas" onchange="setSubtitle(this.value)"></select>
@@ -143,6 +144,35 @@
           Progresso salvo no servidor: continue de onde parou em qualquer aparelho da casa.
         </div>
       </aside>
+    </div>
+  </div>
+
+  <div class="overlay" id="castModal">
+    <div class="links-panel cast-panel">
+      <button class="closex" id="closeCast">×</button>
+      <h2>📺 Transmitir</h2>
+      <p class="muted" id="castStatus">Toque em conectar para procurar um Chromecast na rede.</p>
+      <div id="castNow" hidden>
+        <div class="cast-now">
+          <b id="castTitle"></b>
+          <small id="castDevice"></small>
+        </div>
+        <div class="cast-progress">
+          <input type="range" id="castSeek" min="0" max="1000" step="1" value="0" title="Progresso">
+          <div class="cast-times"><span id="castElapsed">0:00</span><span id="castTotal">0:00</span></div>
+        </div>
+        <div class="cast-controls">
+          <button class="btn" id="castBack" title="Voltar 10 segundos">⏪ 10s</button>
+          <button class="btn primary" id="castPlay">▶ Reproduzir</button>
+          <button class="btn" id="castFwd" title="Avançar 10 segundos">10s ⏩</button>
+        </div>
+      </div>
+      <div class="cast-actions">
+        <button class="btn primary" id="castConnect">Conectar a um Chromecast</button>
+        <button class="btn" id="castStop" hidden>Parar transmissão</button>
+      </div>
+      <p class="muted small">Funciona com Chromecast, Google TV e TVs Android. A Samsung
+        integrada não possui Google Cast; nesse caso use um Chromecast externo.</p>
     </div>
   </div>
 
@@ -197,6 +227,18 @@
   </div>
 
   <div id="toast"></div>
+  <!-- Google Cast oficial: o botao so aparece quando o SDK esta disponivel.
+       Em TVs antigas/HTTP local o SDK pode nao carregar; o player segue normal. -->
+  <script>
+  window.__lyplayCastAvailable = false;
+  window.__onGCastApiAvailable = function (available) {
+    window.__lyplayCastAvailable = !!available;
+    try {
+      document.dispatchEvent(new CustomEvent('lyplay-cast-ready', { detail: !!available }));
+    } catch (e) { /* navegador antigo: o app consulta a flag ao iniciar */ }
+  };
+  </script>
+  <script async src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
   <!-- hls.js: TVs/navegadores antigos nao tocam .m3u8 direto no <video>. -->
   <script src="/hls.min.js"></script>
   <script>

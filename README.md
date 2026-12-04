@@ -1,6 +1,6 @@
 # LYPlay
 
-**Versão v1.2.0 — edição privada (hospedagem em VPS)**
+**Versão v1.2.1 — edição privada (hospedagem em VPS)**
 
 App web para assistir animes, séries e filmes **sem anúncio**, usando os sites do
 `links.txt` como origem dos vídeos. O player usa HLS no navegador, com **hls.js
@@ -98,6 +98,7 @@ Conteúdo:
 | `links.txt` | Lista compartilhada de URLs `/detail/` |
 | `users.json` | Contas, hashes scrypt, bloqueios |
 | `sessions.json` | Sessões ativas e tokens CSRF |
+| `cast_secret` | Segredo local que assina os tokens temporários de mídia do Chromecast |
 | `state/<usuario>.json` | Progresso, favoritos e preferências por conta |
 | `state.json` | Estado legado (migrado uma vez para `leonardo`) |
 | `backups/` | Cópias de segurança criadas antes da migração do catálogo |
@@ -400,6 +401,27 @@ reverso, os cabeçalhos `X-Forwarded-*`, `proxy_buffering off` e os timeouts de
   `npx esbuild static/app.js --target=chrome53 --outfile=static/app.compat.js`.
 - “Continuar assistindo” sincroniza o minuto exato entre aparelhos da mesma conta.
 
+### Transmitir para Chromecast
+
+- O botão **📺 Cast** aparece no player quando o navegador (Chrome/Edge) carrega o
+  SDK oficial do Google Cast em uma página **HTTPS** e há um receptor na rede.
+- Usa o **Default Media Receiver** oficial (`CC1AD845`), sem app receptor próprio.
+  Funciona com **Chromecast externo**, **Google TV** e TVs **Android TV**.
+- A TV Samsung integrada (ex.: UN50AU8000) **não** possui Google Cast. Nesse caso,
+  conecte um Chromecast externo à HDMI e selecione essa entrada na TV.
+- O receptor não tem o cookie de sessão do LYPlay. Por isso o servidor emite um
+  **token de mídia assinado e de curta duração** (6 h) para `/media`; esse token
+  não abre `/api/*`, `/image` nem as telas. O proxy `/media` envia cabeçalhos CORS
+  para o receptor buscar o HLS.
+- O painel permite conectar, pausar/retomar, avançar/voltar 10 s, arrastar a barra
+  de progresso e encerrar a transmissão. O progresso continua sendo salvo na conta.
+- Limitações: o receptor precisa alcançar a URL pública em HTTPS; o formato do HLS
+  precisa ser compatível (H.264/AAC é o caso mais seguro; HEVC/H.265 e áudio AC-3
+  podem falhar); legendas e troca automática de episódio não são transmitidas; ao
+  trocar de episódio ou fechar o player a sessão de Cast é encerrada.
+- TVs antigas que usam `static/app.compat.js` continuam com o player normal, mas
+  sem o botão de Cast (a versão compatível não é regenerada automaticamente).
+
 ### Layout e dispositivos
 
 Na primeira visita, o LYPlay escolhe o layout pela largura da área de visualização:
@@ -424,7 +446,9 @@ automático. Nada disso é enviado ao servidor nem misturado com a conta.
   loopback, privados, link-local, metadados, redirecionamentos e portas fora 80/443.
 - **XSS/path traversal**: escape no frontend e validação de caminho estático no backend.
 - **Rate limit** em login, API, estado, reload, mídia e imagens.
-- **CORS removido**: somente SameSite/origem permitida.
+- **CORS**: as APIs continuam restritas à mesma origem; somente `/media` responde
+  `Access-Control-Allow-Origin: *`, com sessão ou token de mídia, para o Chromecast
+  buscar playlists/segmentos. O token de mídia não acessa `/api/*` nem `/image`.
 - **Bind**: padrão `127.0.0.1`; `LYPLAY_BIND=0.0.0.0` exige configuração explícita
   e firewall. O startup avisa quando o servidor não está restrito ao loopback.
 - **Conexões**: timeout ocioso de 60 s, backlog de 128 conexões e threads daemon,
@@ -437,7 +461,7 @@ automático. Nada disso é enviado ao servidor nem misturado com a conta.
 ```bash
 # backup (pare o servico ou use flock; o app ja escreve de forma atomica)
 sudo tar -czf /root/lyplay-$(date +%F).tar.gz \
-  -C /var/lib/lyplay links.txt users.json sessions.json state state.json \
+  -C /var/lib/lyplay links.txt users.json sessions.json cast_secret state state.json \
   backups import 2>/dev/null || true
 
 # restore

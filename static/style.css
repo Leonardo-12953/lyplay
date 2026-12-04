@@ -187,6 +187,21 @@ h2.sec::before { content: ''; width: 4px; height: 20px; background: var(--accent
 .shortcuts { padding: 12px 14px; color: var(--muted); font-size: 10px; line-height: 1.8; border-top: 1px solid var(--line); flex-shrink: 0; }
 .shortcuts kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
 
+/* Chromecast: painel de controle do aparelho remoto. */
+#castModal { z-index: 300; }
+.cast-panel { max-width: 520px; }
+.cast-now { display: flex; flex-direction: column; gap: 3px; padding: 14px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel2); }
+.cast-now b { font-size: 15px; line-height: 1.4; }
+.cast-now small { color: var(--muted); font-size: 12px; }
+.cast-progress { margin: 4px 0 14px; }
+.cast-progress input[type="range"] { width: 100%; accent-color: var(--accent); }
+.cast-times { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 4px; }
+.cast-controls, .cast-actions { display: flex; gap: 9px; flex-wrap: wrap; }
+.cast-controls { margin-bottom: 16px; }
+.cast-controls .btn { flex: 1; min-width: 96px; }
+.cast-actions .btn { flex: 1; }
+.cast-panel .small { margin-top: 14px; line-height: 1.6; }
+
 /* explorar */
 .explore-help {
   margin: 22px 0 6px; padding: 16px 18px; border: 1px solid var(--line);
@@ -317,6 +332,8 @@ html[data-layout="mobile"] .episodes {
 html[data-layout="mobile"] .player-head { flex-wrap: wrap; padding: 8px 10px; }
 html[data-layout="mobile"] .player-head .t { flex-basis: 100%; }
 html[data-layout="mobile"] .player-head select { flex: 1; min-width: 90px; }
+html[data-layout="mobile"] .cast-controls .btn { min-width: 0; }
+html[data-layout="mobile"] .cast-actions { flex-direction: column; }
 html[data-layout="mobile"] .player-body {
   grid-template-columns: 1fr; grid-template-rows: 42vh minmax(0, 1fr);
 }

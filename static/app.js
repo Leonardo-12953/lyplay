@@ -776,6 +776,7 @@ async function play(id, ep, sp) {
   await loadState();   // sincroniza antes de decidir de onde retomar
   const item = library.find(i => i.id === id || i.parentId === id);
   if (!item) return;
+  if (castState.active) castDisconnect(false);
   if (state.player && $('#player').classList.contains('open')) {
     state.player.pause();
     destroyHls();
@@ -852,6 +853,7 @@ function syncPlayerLayout() {
 }
 
 function saveWatched() {
+  if (castState.active) return Promise.resolve();
   const v = state.player;
   if (!state.item || !v || !isFinite(v.duration) || v.duration < 1) return Promise.resolve();
   return saveProgressEntry(progressKey(state.item.id, state.seasonParam, state.ep), {
@@ -864,6 +866,8 @@ function saveWatched() {
 
 async function goEpisode(delta) {
   if (!state.item || !$('#player').classList.contains('open')) return;
+  const wasCasting = castState.active;
+  if (wasCasting) castDisconnect(false);
   const ep = Number(state.ep) + delta;
   let targetEp = ep, targetSp = state.seasonParam;
   if (!(state.episodes || []).some(e => Number(e.number) === ep)) {
@@ -875,10 +879,12 @@ async function goEpisode(delta) {
     targetSp = other.param;
     targetEp = delta > 0 ? 1 : (Number(other.episodes) || 1);
   }
-  try {
-    if (delta > 0) await saveWatched();
-    else if (state.saveNow) await state.saveNow(true);
-  } catch (e) { /* continua: o pior e perder o ultimo segundo de progresso */ }
+  if (!wasCasting) {
+    try {
+      if (delta > 0) await saveWatched();
+      else if (state.saveNow) await state.saveNow(true);
+    } catch (e) { /* continua: o pior e perder o ultimo segundo de progresso */ }
+  }
   toast(delta > 0 ? 'Próximo episódio…' : 'Episódio anterior');
   await play(state.item.id, targetEp, targetSp);
 }
@@ -960,7 +966,8 @@ function setupProgress(v) {
     title: titleOf(state.item)
   });
   const save = (force = false) => {
-    if (!v || !isFinite(v.duration) || v.duration < 1) return;
+    if (castState.active) return Promise.resolve();
+    if (!v || !isFinite(v.duration) || v.duration < 1) return Promise.resolve();
     const now = Date.now();
     if (!force && now - state.lastSaved < 4000) return;
     state.lastSaved = now;
@@ -972,6 +979,7 @@ function setupProgress(v) {
   v.addEventListener('seeked', () => save(true).catch(() => {}));
   // sendBeacon funciona mesmo quando a aba fecha (fetch normal pode ser cancelado)
   const bye = () => {
+    if (castState.active) return;
     if (v && isFinite(v.duration) && v.duration >= 1) {
       beaconState({ progress: { [key]: entry() } });
     }
@@ -991,7 +999,9 @@ function setupProgress(v) {
 }
 
 function closePlayer(saveOnly = false) {
-  if (!saveOnly && state.saveNow) state.saveNow(true).catch(() => {});
+  const wasCasting = castState.active;
+  if (wasCasting) castDisconnect(false);
+  if (!saveOnly && !wasCasting && state.saveNow) state.saveNow(true).catch(() => {});
   if (state.player) {
     state.player.pause();
     destroyHls();
@@ -1019,6 +1029,402 @@ function closePlayer(saveOnly = false) {
   renderGrid();
 }
 
+/* ---------------- Google Cast (Chromecast) ---------------- */
+
+const castState = {
+  ready: false, initialized: false, session: null, media: null, active: false,
+  device: '', pending: false, localWasPlaying: false, lastSave: 0, dragging: false,
+  localGuard: null
+};
+
+function castSupported() {
+  return !!(window.chrome && window.chrome.cast && window.chrome.cast.initialize);
+}
+
+function initCastSdk() {
+  if (castState.initialized || !castSupported()) return;
+  castState.initialized = true;
+  try {
+    const request = new window.chrome.cast.SessionRequest('CC1AD845');
+    const config = new window.chrome.cast.ApiConfig(
+      request, castOnSession, castOnReceiver,
+      window.chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED);
+    window.chrome.cast.initialize(config, function () {
+      castState.ready = true;
+      castUpdateButton();
+      if (castState.session) castSetStatus('Conectado a ' + castState.device + '.');
+    }, function () {
+      castState.ready = false;
+      castState.initialized = false;
+      castUpdateButton();
+    });
+  } catch (e) {
+    castState.ready = false;
+    castState.initialized = false;
+  }
+}
+
+function castOnReceiver(available) {
+  castState.ready = !!available;
+  castUpdateButton();
+  if (!available) castSetStatus('Nenhum Chromecast encontrado nesta rede.');
+}
+
+function castSetStatus(msg) {
+  const el = $('#castStatus');
+  if (el) el.textContent = msg;
+}
+
+function castUpdateButton() {
+  const b = $('#castBtn');
+  if (!b) return;
+  b.hidden = !castState.ready;
+  b.classList.toggle('on', castState.active);
+  b.textContent = castState.active ? '📺 No ar' : '📺 Cast';
+  const connectBtn = $('#castConnect');
+  if (connectBtn) {
+    connectBtn.textContent = castState.session
+      ? 'Transmitir o vídeo atual' : 'Conectar a um Chromecast';
+  }
+}
+
+function openCastPanel() {
+  const modal = $('#castModal');
+  if (!modal) return;
+  modal.classList.add('open');
+  document.body.style.overflow = 'hidden';
+  castUpdateUI();
+  if (!castState.ready) {
+    castSetStatus('Google Cast indisponível neste navegador. Abra o LYPlay no Chrome/Edge (HTTPS) e tente novamente.');
+  } else if (!castState.session) {
+    castSetStatus('Conecte-se a um Chromecast para transmitir o vídeo atual.');
+  }
+}
+
+function closeCastPanel() {
+  const modal = $('#castModal');
+  if (modal) modal.classList.remove('open');
+  if (!$('#player').classList.contains('open')) document.body.style.overflow = '';
+}
+
+function castConnect() {
+  if (!castState.ready) {
+    castSetStatus('Google Cast indisponível. Use Chrome/Edge com o LYPlay em HTTPS.');
+    initCastSdk();
+    return;
+  }
+  if (castState.session) {
+    castLoadCurrent();
+    return;
+  }
+  if (castState.pending) return;
+  castState.pending = true;
+  castSetStatus('Abrindo a lista de aparelhos…');
+  castUpdateUI();
+  window.chrome.cast.requestSession(castOnSession, function (err) {
+    castState.pending = false;
+    const detail = err && err.description ? err.description : 'tente novamente';
+    castSetStatus('Não foi possível conectar: ' + detail);
+    castUpdateUI();
+  });
+}
+
+function castOnSession(session) {
+  castState.pending = false;
+  castState.session = session;
+  castState.device = (session.receiver && session.receiver.friendlyName) || 'Chromecast';
+  session.addUpdateListener(castOnSessionStatus);
+  if (typeof session.addMediaListener === 'function') {
+    session.addMediaListener(castAttachMedia);
+  }
+  if (session.media && session.media.length) {
+    castAttachMedia(session.media[0]);
+  } else if (state.item && $('#player').classList.contains('open')) {
+    castLoadCurrent();
+  } else {
+    castSetStatus('Conectado a ' + castState.device + '. Abra um vídeo para transmitir.');
+  }
+  castUpdateUI();
+}
+
+function castOnSessionStatus(isAlive) {
+  if (!castState.session) return;
+  const status = castState.session.status;
+  if (!isAlive || status === 'stopped' || status === 'disconnected') {
+    castCleanup(false);
+    castSetStatus('A transmissão foi encerrada.');
+    toast('Transmissão encerrada');
+  }
+}
+
+function castCleanup(stopSession) {
+  const session = castState.session;
+  const media = castState.media;
+  if (media && typeof media.removeUpdateListener === 'function') {
+    try { media.removeUpdateListener(castOnMediaStatus); } catch (e) { /* ja removido */ }
+  }
+  if (session && typeof session.removeMediaListener === 'function') {
+    try { session.removeMediaListener(castAttachMedia); } catch (e) { /* ja removido */ }
+  }
+  if (session && typeof session.removeUpdateListener === 'function') {
+    try { session.removeUpdateListener(castOnSessionStatus); } catch (e) { /* ja removido */ }
+  }
+  castState.session = null;
+  castState.media = null;
+  castState.active = false;
+  castState.device = '';
+  castState.pending = false;
+  castState.dragging = false;
+  const now = $('#castNow');
+  if (now) now.hidden = true;
+  const stopBtn = $('#castStop');
+  if (stopBtn) stopBtn.hidden = true;
+  const connectBtn = $('#castConnect');
+  if (connectBtn) connectBtn.hidden = false;
+  castUpdateButton();
+  if (stopSession && session) {
+    try { session.stop(function () {}, function () {}); } catch (e) { /* ja parou */ }
+  }
+}
+
+function castDisconnect(resumeLocal) {
+  const at = castCurrentTime(castState.media);
+  if (castState.media) castSaveProgress(castState.media, true);
+  castCleanup(true);
+  castSetStatus('Transmissão encerrada.');
+  closeCastPanel();
+  if (resumeLocal && state.player && at > 0) {
+    try { state.player.currentTime = at; } catch (e) { /* sem seek local */ }
+    state.player.play().catch(function () {});
+  }
+  toast('Transmissão encerrada');
+}
+
+async function castLoadCurrent() {
+  if (!castState.session) {
+    castSetStatus('Conecte-se a um Chromecast primeiro.');
+    return;
+  }
+  if (!state.item || !$('#player').classList.contains('open')) {
+    castSetStatus('Abra um vídeo para transmitir.');
+    return;
+  }
+  const v = state.player;
+  const at = castState.active ? castCurrentTime(castState.media)
+    : (v && isFinite(v.currentTime) ? v.currentTime : 0);
+  castSetStatus('Preparando o vídeo…');
+  castUpdateUI();
+  try {
+    const data = await apiPost('/api/cast/prepare', {
+      host: state.item.host,
+      param: state.seasonParam || state.item.param || '',
+      ep: state.ep,
+      movie: state.item.category === 'movie',
+      quality: state.quality || ''
+    });
+    if (!castState.session) throw new Error('a conexão com o Chromecast foi encerrada');
+    const url = window.location.origin + data.url;
+    const info = new window.chrome.cast.media.MediaInfo(
+      url, data.contentType || 'application/x-mpegURL');
+    info.streamType = window.chrome.cast.media.StreamType.BUFFERED;
+    try {
+      info.metadata = new window.chrome.cast.media.GenericMediaMetadata();
+      info.metadata.title = titleOf(state.item)
+        + (state.item.category === 'movie' ? '' : ' • Ep ' + state.ep);
+    } catch (e) { /* metadados sao opcionais */ }
+    const request = new window.chrome.cast.media.LoadRequest(info);
+    request.autoplay = true;
+    if (at > 1) request.currentTime = at;
+    castState.pending = true;
+    castState.session.loadMedia(request, function (media) {
+      castState.pending = false;
+      castAttachMedia(media);
+    }, function (err) {
+      castState.pending = false;
+      const detail = err && err.description ? err.description : 'formato talvez não compatível';
+      castSetStatus('Falha ao transmitir: ' + detail);
+      castUpdateUI();
+      toast('O Chromecast recusou o vídeo');
+    });
+  } catch (e) {
+    castSetStatus('Falha ao preparar o vídeo: ' + e.message);
+  }
+  castUpdateUI();
+}
+
+function castAttachMedia(media) {
+  if (!media || !castState.session) return;
+  if (media === castState.media) {
+    castOnMediaStatus(media);
+    return;
+  }
+  if (castState.media && typeof castState.media.removeUpdateListener === 'function') {
+    try { castState.media.removeUpdateListener(castOnMediaStatus); } catch (e) { /* ja removido */ }
+  }
+  castState.media = media;
+  castState.active = true;
+  castState.lastSave = Date.now();
+  if (typeof media.addUpdateListener === 'function') media.addUpdateListener(castOnMediaStatus);
+  if (state.player) {
+    castState.localWasPlaying = !state.player.paused;
+    try { state.player.pause(); } catch (e) { /* sem player local */ }
+    if (!castState.localGuard) {
+      castState.localGuard = function () {
+        if (castState.active && state.player && !state.player.paused) {
+          state.player.pause();
+          toast('O vídeo está sendo transmitido no Chromecast');
+        }
+      };
+    }
+    if (!state.player.dataset.castGuarded) {
+      state.player.addEventListener('play', castState.localGuard);
+      state.player.dataset.castGuarded = '1';
+    }
+  }
+  const connectBtn = $('#castConnect');
+  if (connectBtn) connectBtn.hidden = true;
+  const stopBtn = $('#castStop');
+  if (stopBtn) stopBtn.hidden = false;
+  const now = $('#castNow');
+  if (now) now.hidden = false;
+  const titleEl = $('#castTitle');
+  if (titleEl) titleEl.textContent = state.item ? titleOf(state.item) : '';
+  const devEl = $('#castDevice');
+  if (devEl) devEl.textContent = castState.device ? 'Transmitindo para ' + castState.device : 'Transmitindo';
+  castSetStatus('Use os controles abaixo ou o controle da própria TV.');
+  castOnMediaStatus(media);
+}
+
+function castOnMediaStatus(media) {
+  if (!media || media !== castState.media) return;
+  castUpdateUI(media);
+  castSaveProgress(media, false);
+}
+
+function castDuration(media) {
+  try {
+    if (media.media && media.media.duration) return Number(media.media.duration);
+  } catch (e) { /* midia ainda carregando */ }
+  return 0;
+}
+
+function castCurrentTime(media) {
+  try { return Number(media.getEstimatedTime()) || 0; } catch (e) { return 0; }
+}
+
+function castSaveProgress(media, force) {
+  if (!state.item || !media) return;
+  const duration = castDuration(media);
+  if (!isFinite(duration) || duration < 1) return;
+  const now = Date.now();
+  if (!force && now - castState.lastSave < 4000) return;
+  castState.lastSave = now;
+  const time = Math.min(castCurrentTime(media), duration);
+  // Metadados prontos mas sem posicao real ainda: nao zera o progresso salvo.
+  if (time < 1) return;
+  saveProgressEntry(progressKey(state.item.id, state.seasonParam, state.ep), {
+    itemId: state.item.id, parentId: state.item.parentId || null,
+    seasonParam: state.seasonParam, ep: state.ep,
+    time: time, duration: duration, updated: now,
+    title: titleOf(state.item)
+  }).catch(function () {});
+}
+
+function castUpdateUI(media) {
+  media = media || castState.media;
+  const now = $('#castNow');
+  if (now) now.hidden = !media;
+  const playBtn = $('#castPlay');
+  if (playBtn) {
+    const playing = !!(media && media.playerState === 'PLAYING');
+    playBtn.textContent = playing ? '⏸ Pausar' : '▶ Reproduzir';
+  }
+  const total = media ? castDuration(media) : 0;
+  const current = media ? castCurrentTime(media) : 0;
+  const totalEl = $('#castTotal');
+  if (totalEl) totalEl.textContent = fmtTime(total);
+  const elapsedEl = $('#castElapsed');
+  if (elapsedEl) elapsedEl.textContent = fmtTime(current);
+  const seek = $('#castSeek');
+  if (seek && !castState.dragging) {
+    seek.value = total > 0 ? String(Math.round(current / total * 1000)) : '0';
+  }
+  castUpdateButton();
+}
+
+function castToggle() {
+  if (!castState.media) {
+    castConnect();
+    return;
+  }
+  const playing = castState.media.playerState === 'PLAYING';
+  const done = function (err) {
+    if (err) toast('O aparelho não aceitou o comando');
+  };
+  try {
+    if (playing) castState.media.pause(null, done);
+    else castState.media.play(null, done);
+  } catch (e) { /* sessao encerrada */ }
+}
+
+function castSeekTo(seconds) {
+  if (!castState.media) return;
+  try {
+    castState.media.seek(seconds, function (err) {
+      if (err) toast('Não foi possível mover no aparelho');
+    });
+  } catch (e) { /* sessao encerrada */ }
+}
+
+function castSeekBy(delta) {
+  if (!castState.media) return;
+  const total = castDuration(castState.media);
+  let target = castCurrentTime(castState.media) + delta;
+  if (target < 0) target = 0;
+  if (total > 0 && target > total - 1) target = Math.max(0, total - 1);
+  castSeekTo(target);
+  castUpdateUI();
+}
+
+function castBindUi() {
+  const btn = $('#castBtn');
+  if (btn) btn.onclick = openCastPanel;
+  const close = $('#closeCast');
+  if (close) close.onclick = closeCastPanel;
+  const connect = $('#castConnect');
+  if (connect) connect.onclick = castConnect;
+  const stop = $('#castStop');
+  if (stop) stop.onclick = function () { castDisconnect(true); };
+  const play = $('#castPlay');
+  if (play) play.onclick = castToggle;
+  const back = $('#castBack');
+  if (back) back.onclick = function () { castSeekBy(-10); };
+  const fwd = $('#castFwd');
+  if (fwd) fwd.onclick = function () { castSeekBy(10); };
+  const seek = $('#castSeek');
+  if (seek) {
+    seek.addEventListener('input', function () {
+      castState.dragging = true;
+      const total = castDuration(castState.media);
+      const elapsed = total > 0 ? Number(seek.value) / 1000 * total : 0;
+      const el = $('#castElapsed');
+      if (el) el.textContent = fmtTime(elapsed);
+    });
+    seek.addEventListener('change', function () {
+      const total = castDuration(castState.media);
+      const elapsed = total > 0 ? Number(seek.value) / 1000 * total : 0;
+      castState.dragging = false;
+      castSeekTo(elapsed);
+    });
+  }
+  document.addEventListener('lyplay-cast-ready', function (event) {
+    if (event.detail) initCastSdk();
+    else castUpdateButton();
+  });
+  if (window.__lyplayCastAvailable) initCastSdk();
+  castUpdateButton();
+}
+
 function loadSelects() {
   $('#qualitySel').innerHTML = state.sources.map(s => `<option value="${esc(s.label)}" ${s.label === state.quality ? 'selected' : ''}>${esc(s.label)}</option>`).join('');
   if ($('#qualitySel').selectedIndex < 0) $('#qualitySel').selectedIndex = 0;
@@ -1029,10 +1435,15 @@ function loadSelects() {
 function setQuality(val) {
   const v = state.player;
   if (!v) return;
-  const at = v.currentTime || 0;
-  const playing = !v.paused;
   state.quality = val;
   store.set('quality', val);
+  if (castState.active) {
+    toast('Qualidade: ' + val);
+    castLoadCurrent();
+    return;
+  }
+  const at = v.currentTime || 0;
+  const playing = !v.paused;
   attachStream(v, '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === val).url) + '&host=' + encodeURIComponent(state.item.host));
   setupSubtitles(v);  // <track> some ao trocar a fonte: readiciona e reaplica PT.
   v.addEventListener('loadedmetadata', () => { v.currentTime = at; if (playing) v.play(); }, { once: true });
@@ -1157,6 +1568,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#prevEp').onclick = prevEpisode;
   $('#nextEp').onclick = nextEpisode;
   $('#fullscreenBtn').onclick = toggleFullscreen;
+  castBindUi();
   let layoutResizeTimer;
   window.addEventListener('resize', () => {
     syncPlayerLayout();
@@ -1177,12 +1589,21 @@ document.addEventListener('DOMContentLoaded', () => {
     if (e.key === 'Escape') {
       // O modal de login e obrigatorio: nao fecha com Esc.
       if ($('#adminModal').classList.contains('open')) closeAdmin();
+      else if ($('#castModal').classList.contains('open')) closeCastPanel();
       else if ($('#player').classList.contains('open')) closePlayer(false);
       else if ($('#linksModal').classList.contains('open')) closeLinks();
       else if ($('#detail').classList.contains('open')) closeDetail();
     }
     if (!state.player || !$('#player').classList.contains('open')) return;
     if (['INPUT', 'SELECT'].includes(document.activeElement.tagName)) return;
+    if (castState.active) {
+      if (e.key === 'n' || e.key === 'N') { toast('Pare a transmissão para trocar de episódio'); e.preventDefault(); }
+      if (e.key === 'p' || e.key === 'P') { toast('Pare a transmissão para trocar de episódio'); e.preventDefault(); }
+      if (e.key === 'ArrowRight') { castSeekBy(10); e.preventDefault(); }
+      if (e.key === 'ArrowLeft') { castSeekBy(-10); e.preventDefault(); }
+      if (e.key === ' ') { castToggle(); e.preventDefault(); }
+      return;
+    }
     if (e.key === 'n' || e.key === 'N') { nextEpisode(); e.preventDefault(); }
     if (e.key === 'p' || e.key === 'P') { prevEpisode(); e.preventDefault(); }
     if (e.key === 'ArrowRight') { state.player.currentTime += 10; e.preventDefault(); }

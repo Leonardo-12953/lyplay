@@ -6,6 +6,7 @@ Argon2id para este caso), sessoes em disco e cookies HttpOnly/Secure/SameSite.
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
 import hashlib
 import hmac
@@ -34,13 +35,20 @@ _secure_override = os.environ.get("LYPLAY_COOKIE_SECURE", "auto").strip().lower(
 _rate_lock = threading.Lock()
 _rate_hits: dict[str, list[float]] = {}
 
+# Token de midia para o Chromecast: o receptor nao tem o cookie de sessao.
+# Curto, assinado e restrito a /media pelo servidor.
+CAST_SECRET_FILE = "cast_secret"
+CAST_TOKEN_TTL = 6 * 3600
+_cast_secret_cache: bytes | None = None
+
 # Diagnostico sob demanda: apenas a quantidade de chaves, nunca os valores.
 diagnostics.register_gauge("auth.rate_hits_keys", lambda: len(_rate_hits))
 
 
 def configure(data_dir=None) -> None:
-    global _ttl, _secure_override, _scrypt_n, _maxmem
+    global _ttl, _secure_override, _scrypt_n, _maxmem, _cast_secret_cache
     storage.set_data_dir(data_dir)
+    _cast_secret_cache = None
     _ttl = max(300, int(os.environ.get("LYPLAY_SESSION_TTL", str(_ttl))))
     _secure_override = os.environ.get("LYPLAY_COOKIE_SECURE", "auto").strip().lower()
     _scrypt_n = max(8192, int(os.environ.get("LYPLAY_SCRYPT_N", str(_scrypt_n))))
@@ -284,6 +292,84 @@ def current_session(handler):
         touch_session(sid)
         return {"sid": sid, "csrf": rec.get("csrf"), "user": user}
     return None
+
+
+# ---------------------- midia para Chromecast ----------------------
+
+def _b64encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64decode(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def _cast_secret() -> bytes:
+    """Segredo persistente por instalacao; nunca fica no codigo/git."""
+    global _cast_secret_cache
+    if _cast_secret_cache:
+        return _cast_secret_cache
+    target = storage.path(CAST_SECRET_FILE)
+    try:
+        raw = target.read_bytes().strip()
+        if len(raw) >= 32:
+            _cast_secret_cache = raw
+            return raw
+    except OSError:
+        pass
+    with storage.file_lock():
+        try:
+            raw = target.read_bytes().strip()
+            if len(raw) < 32:
+                raise OSError("segredo invalido")
+        except OSError:
+            raw = secrets.token_bytes(32)
+            storage.atomic_write_bytes(target, raw)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+        _cast_secret_cache = raw
+        return raw
+
+
+def create_cast_token(user_id: str, ttl: int | None = None) -> str:
+    """Gera um token assinado, valido apenas para /media.
+
+    O cookie de sessao continua sendo a unica forma de acessar /api/*, /image
+    e as telas. O Chromecast recebe somente este token de curta duracao.
+    """
+    uid = validate_username(user_id)
+    expires = int(time.time()) + max(1, int(CAST_TOKEN_TTL if ttl is None else ttl))
+    payload = json.dumps(
+        {"v": 1, "u": uid, "e": expires, "n": secrets.token_hex(8)},
+        separators=(",", ":"), sort_keys=True).encode("utf-8")
+    body = _b64encode(payload)
+    signature = hmac.new(_cast_secret(), body.encode("ascii"), hashlib.sha256).digest()
+    return body + "." + _b64encode(signature)
+
+
+def verify_cast_token(token: str):
+    """Devolve o usuario publico se o token for valido e o usuario estiver ativo."""
+    try:
+        body, signature = str(token or "").split(".", 1)
+        given = _b64decode(signature)
+        expected = hmac.new(_cast_secret(), body.encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(given, expected):
+            return None
+        payload = json.loads(_b64decode(body))
+        if not isinstance(payload, dict):
+            return None
+        if int(payload.get("e") or 0) < int(time.time()):
+            return None
+        uid = validate_username(payload.get("u"))
+    except Exception:
+        return None
+    user = get_user(uid)
+    if not user or user.get("disabled") or is_locked(user):
+        return None
+    return public_user(user)
 
 
 def session_count() -> int:

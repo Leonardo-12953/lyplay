@@ -433,6 +433,98 @@ class LYPlayTests(unittest.TestCase):
         self.assertTrue(any(k.lower() == "x-content-type-options" and v == "nosniff"
                             for k, v in c.last_headers))
 
+    def test_media_aceita_token_cast_sem_sessao_mas_nao_abre_api(self):
+        c = Client()
+        token = auth.create_cast_token("leonardo")
+        target = "https://site.teste/seg.ts"
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+        url = ("/media?url=" + urllib.parse.quote(target, safe="")
+               + "&host=site.teste&cast=" + urllib.parse.quote(token, safe=""))
+        with patch.object(netguard, "_resolve", return_value=fake_ip), \
+             patch.object(server, "_fetch_asset", return_value=(
+                b"segmento", {"Content-Type": "video/mp2t"}, target)):
+            status, _, _ = c.request("GET", url)
+        self.assertEqual(status, 200)
+        self.assertEqual(c.last_raw, b"segmento")
+        self.assertTrue(any(k.lower() == "access-control-allow-origin" and v == "*"
+                            for k, v in c.last_headers))
+        # O mesmo token nao pode ser usado nas rotas privadas normais.
+        self.assertEqual(c.request("GET", "/api/state?cast=" + token)[0], 401)
+        self.assertEqual(c.request("GET", "/image?url=https%3A%2F%2Fsite.teste%2Fa.jpg&cast=" + token)[0], 401)
+        # Token invalido tambem nao abre /media.
+        bad = ("/media?url=" + urllib.parse.quote(target, safe="")
+               + "&host=site.teste&cast=invalido")
+        self.assertEqual(c.request("GET", bad)[0], 401)
+
+    def test_media_responde_preflight_cors_do_chromecast(self):
+        c = Client()
+        status, headers, _ = c.request("OPTIONS", self._media_url("https://site.teste/lista.m3u8"))
+        self.assertEqual(status, 204)
+        got = {k.lower(): v for k, v in headers}
+        self.assertEqual(got.get("access-control-allow-origin"), "*")
+        self.assertIn("GET", got.get("access-control-allow-methods", ""))
+        self.assertIn("Range", got.get("access-control-allow-headers", ""))
+        self.assertEqual(c.request("OPTIONS", "/api/state")[0], 404)
+
+    def test_media_hls_cast_propaga_token_atual_para_cada_requisicao(self):
+        c = Client()
+        target = "https://site.teste/lista.m3u8"
+        playlist = (b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://site.teste/key.bin\"\n"
+                    b"https://site.teste/seg1.ts\n")
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+        first = auth.create_cast_token("leonardo")
+        second = auth.create_cast_token("leonardo")
+        with patch.object(netguard, "_resolve", return_value=fake_ip), \
+             patch.object(server, "_fetch_asset", return_value=(
+                playlist, {"Content-Type": "application/vnd.apple.mpegurl"}, target)):
+            base = ("/media?url=" + urllib.parse.quote(target, safe="")
+                    + "&host=site.teste&cast=")
+            self.assertEqual(c.request("GET", base + first)[0], 200)
+            first_body = c.last_raw
+            self.assertEqual(c.request("GET", base + second)[0], 200)
+            second_body = c.last_raw
+        self.assertIn(("cast=" + first).encode(), first_body)
+        self.assertIn(("cast=" + second).encode(), second_body)
+        self.assertNotIn(("cast=" + first).encode(), second_body)
+        self.assertIn(b"URI=\"/media?url=", first_body)
+
+    def test_cast_prepare_exige_sessao(self):
+        c = Client()
+        status, _, _ = c.request("POST", "/api/cast/prepare", {
+            "host": "site.teste", "param": "serie-1", "ep": 1})
+        self.assertEqual(status, 401)
+
+    def test_cast_prepare_devolve_url_assinada_do_episodio(self):
+        c = self.admin()
+        episode = {"sources": [
+            {"url": "https://site.teste/lista.m3u8", "label": "720p", "rank": 0},
+            {"url": "https://site.teste/lista-360.m3u8", "label": "360p", "rank": 2},
+        ], "subtitles": []}
+        with patch.object(server, "build_episode", return_value=episode), \
+             patch.object(netguard, "_resolve", return_value=[
+                 ipaddress.ip_address("93.184.216.34")]):
+            status, _, data = c.request("POST", "/api/cast/prepare", {
+                "host": "site.teste", "param": "serie-1", "ep": 2,
+                "movie": False, "quality": "360p"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["url"].startswith("/media?"))
+        self.assertEqual(data["contentType"], "application/x-mpegURL")
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(data["url"]).query)
+        self.assertIn("lista-360.m3u8", query["url"][0])
+        self.assertTrue(auth.verify_cast_token(query["cast"][0]))
+
+    def test_cast_token_expirado_e_usuario_desabilitado_sao_rejeitados(self):
+        token = auth.create_cast_token("leonardo")
+        future = int(time.time()) + auth.CAST_TOKEN_TTL + 10
+        with patch.object(auth.time, "time", return_value=future):
+            self.assertIsNone(auth.verify_cast_token(token))
+        self.assertTrue(auth.verify_cast_token(token))
+        try:
+            auth.set_disabled("leonardo", True)
+            self.assertIsNone(auth.verify_cast_token(token))
+        finally:
+            auth.set_disabled("leonardo", False)
+
     def test_update_state_concorrente_preserva_todos_os_aparelhos(self):
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -858,6 +950,9 @@ class MigrationTests(unittest.TestCase):
         masked = server.redact("erro https://site.teste/pt/detail/x/1?token=abc")
         self.assertNotIn("site.teste", masked)
         self.assertIn("[link-redacted]", masked)
+        cast_masked = server.redact("/media?url=x&cast=segredo-do-chromecast")
+        self.assertNotIn("segredo-do-chromecast", cast_masked)
+        self.assertIn("cast=[redacted]", cast_masked)
 
 
 if __name__ == "__main__":
