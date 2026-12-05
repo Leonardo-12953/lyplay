@@ -1,0 +1,959 @@
+"""Testes de seguranca e persistencia do LYPlay (sem acesso a sites externos).
+
+Uso: python3 -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import http.client
+import io
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+TMP = tempfile.mkdtemp(prefix="lyplay-test-")
+os.environ["LYPLAY_DATA_DIR"] = TMP
+os.environ["LYPLAY_COOKIE_SECURE"] = "0"   # WSGI local: sem Secure
+os.environ["LYPLAY_SCRYPT_N"] = "8192"     # scrypt mais rapido nos testes
+
+import auth  # noqa: E402
+import bytecache  # noqa: E402
+import diagnostics  # noqa: E402
+import netguard  # noqa: E402
+import server  # noqa: E402
+import wsgi  # noqa: E402
+
+DATA = Path(TMP)
+ADMIN_PASS = "senha-admin-de-teste"
+GUEST_PASS = "senha-convidade-teste"
+LINK1 = "https://site.teste/pt/detail/drama/serie-1/1"
+LINK2 = "https://site.teste/pt/detail/drama/serie-2/1"
+LINK3 = "https://site.teste/pt/detail/movie/filme-1"
+
+
+class _QuietHandler(server.Handler):
+    """Handler de teste: usa a mesma logica, mas sem poluir a saida."""
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+class Client:
+    """Cliente WSGI minimo, com jar de cookies e CSRF automatico."""
+
+    def __init__(self, host="localhost"):
+        self.host = host
+        self.cookies: dict[str, str] = {}
+        self.csrf = ""
+
+    def request(self, method, path, body=None, extra_headers=None, origin=True):
+        payload = b"" if body is None else json.dumps(body).encode()
+        headers = {}
+        if self.cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+        if origin:
+            headers["Origin"] = f"http://{self.host}"
+        if method != "GET" and self.csrf:
+            headers["X-CSRF-Token"] = self.csrf
+        for key, value in (extra_headers or {}).items():
+            headers[key.replace("_", "-").upper()] = value
+        path = path or "/"
+        environ = {
+            "REQUEST_METHOD": method,
+            "PATH_INFO": path.split("?", 1)[0],
+            "QUERY_STRING": path.split("?", 1)[1] if "?" in path else "",
+            "SERVER_NAME": self.host,
+            "SERVER_PORT": "80",
+            "wsgi.url_scheme": "http",
+            "wsgi.input": io.BytesIO(payload),
+            "CONTENT_LENGTH": str(len(payload)),
+            "CONTENT_TYPE": "application/json",
+            "HTTP_HOST": self.host,
+        }
+        for key, value in headers.items():
+            environ["HTTP_" + key.upper().replace("-", "_")] = value
+
+        captured = {}
+
+        def start(status, response_headers, exc_info=None):
+            captured["status"] = status
+            captured["headers"] = response_headers
+
+        chunks = wsgi.application(environ, start)
+        for key, value in captured.get("headers", []):
+            if key.lower() != "set-cookie":
+                continue
+            pair = value.split(";", 1)[0]
+            if "=" not in pair:
+                continue
+            name, val = pair.split("=", 1)
+            if val:
+                self.cookies[name] = val
+                if name == auth.CSRF_COOKIE:
+                    self.csrf = val
+            else:
+                self.cookies.pop(name, None)
+                if name == auth.CSRF_COOKIE:
+                    self.csrf = ""
+        raw = b"".join(chunks)
+        self.last_raw = raw
+        self.last_headers = captured.get("headers", [])
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            parsed = None
+        return int(captured["status"].split()[0]), captured.get("headers", []), parsed
+
+    def fetch_csrf(self):
+        status, _, data = self.request("POST", "/api/auth/csrf", {})
+        assert status == 200 and data and data.get("csrf")
+        self.csrf = data["csrf"]
+        return data["csrf"]
+
+    def login(self, username, password):
+        self.fetch_csrf()
+        return self.request("POST", "/api/login", {
+            "username": username, "password": password})
+
+
+class LYPlayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.addClassCleanup(shutil.rmtree, TMP, True)
+
+    def setUp(self):
+        for name in ("links.txt", "users.json", "sessions.json", "state.json", ".lyplay.lock"):
+            (DATA / name).unlink(missing_ok=True)
+        auth.create_user("leonardo", "Leonardo", ADMIN_PASS, "admin")
+        if (DATA / "state").exists():
+            shutil.rmtree(DATA / "state")
+        auth._rate_hits.clear()
+        server._cache.clear()
+        server._media_cache.clear()
+        server._rewritten.clear()
+        server._image_cache.clear()
+        server._link_mtime = 0
+        server._links_cache = []
+        netguard._learned_hosts.clear()
+        netguard._dns_cache.clear()
+        # expand_library() normalmente faz requisicoes aos sites: nos testes
+        # queremos apenas verificar autorizacao e persistencia.
+        patcher = patch.object(server, "expand_library", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (DATA / "links.txt").write_text(LINK1 + "\n", encoding="utf-8")
+        server.sync_source_hosts()
+
+    # ---------------- auxiliares ----------------
+
+    def admin(self):
+        c = Client()
+        status, _, _ = c.login("leonardo", ADMIN_PASS)
+        self.assertEqual(status, 200)
+        return c
+
+    def guest(self):
+        auth.create_user("convidado", "Convidado", GUEST_PASS, "guest")
+        c = Client()
+        status, _, _ = c.login("convidado", GUEST_PASS)
+        self.assertEqual(status, 200)
+        return c
+
+    # ---------------- testes ----------------
+
+    def test_api_sem_sessao_devolve_401(self):
+        c = Client()
+        for method, path in (("GET", "/api/auth/me"), ("GET", "/api/state"),
+                             ("GET", "/api/library"), ("POST", "/api/state"),
+                             ("POST", "/api/links/append"), ("POST", "/api/reload")):
+            with self.subTest(method=method, path=path):
+                status, _, data = c.request(method, path, {} if method == "POST" else None)
+                self.assertEqual(status, 401)
+                self.assertIn("Entre", data["error"])
+
+    def test_login_csrf_sessao_e_cookies(self):
+        c = Client()
+        token = c.fetch_csrf()
+        self.assertEqual(len(token), 64)
+        status, headers, data = c.login("leonardo", ADMIN_PASS)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["user"]["role"], "admin")
+        self.assertNotIn("password", data["user"])
+        set_cookies = [v for k, v in headers if k.lower() == "set-cookie"]
+        session_cookie = next(v for v in set_cookies if v.startswith(auth.SESSION_COOKIE))
+        self.assertIn("HttpOnly", session_cookie)
+        self.assertIn("SameSite=Strict", session_cookie)
+        self.assertIn("Path=/", session_cookie)
+        status, _, data = c.request("GET", "/api/auth/me")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["user"]["id"], "leonardo")
+
+    def test_csrf_obrigatorio_nos_posts(self):
+        c = Client()
+        c.fetch_csrf()
+        status, _, _ = c.request("POST", "/api/login", {
+            "username": "leonardo", "password": ADMIN_PASS},
+            extra_headers={"X-CSRF-Token": ""})
+        self.assertEqual(status, 403)
+        c.fetch_csrf()
+        status, _, _ = c.request("POST", "/api/login", {
+            "username": "leonardo", "password": ADMIN_PASS})
+        self.assertEqual(status, 200)
+        # Com sessao, o token precisa casar com o da sessao (nao qualquer cookie).
+        c.cookies[auth.CSRF_COOKIE] = "0" * 64
+        status, _, _ = c.request("POST", "/api/state", {"favorites": []})
+        self.assertEqual(status, 403)
+
+    def test_origem_exigida_no_login(self):
+        c = Client()
+        c.fetch_csrf()
+        status, _, _ = c.request("POST", "/api/login", {
+            "username": "leonardo", "password": ADMIN_PASS},
+            extra_headers={"Origin": "https://atacante.example"})
+        self.assertEqual(status, 403)
+
+    def test_admin_bloqueia_convidado(self):
+        g = self.guest()
+        for method, path, body in (
+            ("GET", "/api/links", None),
+            ("GET", "/api/admin/users", None),
+            ("GET", "/api/admin/status", None),
+            ("POST", "/api/links", {"text": LINK2}),
+            ("POST", "/api/admin/users", {
+                "id": "novo", "name": "Novo", "password": GUEST_PASS, "role": "guest"}),
+        ):
+            with self.subTest(method=method, path=path):
+                status, _, data = g.request(method, path, body)
+                self.assertEqual(status, 403)
+                self.assertTrue(data["error"])
+
+    def test_identidade_so_da_sessao(self):
+        g = self.guest()
+        status, _, _ = g.request("POST", "/api/state?user=leonardo", {
+            "favorites": ["so-do-convidado"]},
+            extra_headers={"X-LYPlay-User": "leonardo"})
+        self.assertEqual(status, 200)
+        self.assertEqual(server.read_state("convidado")["favorites"], ["so-do-convidado"])
+        self.assertEqual(server.read_state("leonardo")["favorites"], [])
+        status, _, data = g.request("GET", "/api/state?user=leonardo")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["favorites"], ["so-do-convidado"])
+
+    def test_append_e_replace_e_dedupe(self):
+        g = self.guest()
+        status, _, data = g.request("POST", "/api/links/append", {"links": [LINK2, LINK2]})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["count"], 2)
+        self.assertNotIn("links", data)  # convidado nao recebe URLs brutas
+        self.assertIn("site.teste", data["hosts"])
+        status, _, data = self.admin().request("POST", "/api/links/append", {"links": [LINK2]})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["links"].count(LINK2), 1)
+        status, _, data = self.admin().request("POST", "/api/links", {"text": LINK1 + "\n" + LINK3})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["links"], [LINK1, LINK3])
+
+    def test_catalogo_nao_devolve_url_bruta(self):
+        g = self.guest()
+        item = {"id": "x", "title": "Titulo", "host": "site.teste",
+                "sourceUrl": LINK1}
+        with patch.object(server, "expand_library", return_value=[item]):
+            status, _, data = g.request("GET", "/api/library")
+        self.assertEqual(status, 200)
+        self.assertNotIn("sourceUrl", data["items"][0])
+        self.assertEqual(data["items"][0]["host"], "site.teste")
+
+    def test_append_concorrente_preserva_todos(self):
+        def append(i):
+            server.append_links([f"https://site.teste/pt/detail/drama/serie-{i}/1"])
+
+        threads = [threading.Thread(target=append, args=(i,)) for i in range(10, 22)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(server.read_links()), 13)  # 1 inicial + 12
+
+    def test_persistencia_e_progresso_por_usuario(self):
+        a, g = self.admin(), self.guest()
+        entry = {"itemId": "x", "ep": 2, "time": 42, "duration": 100, "updated": 123}
+        self.assertEqual(g.request("POST", "/api/state", {"progress": {"x|1|2": entry}})[0], 200)
+        self.assertEqual(a.request("POST", "/api/state", {"progress": {"x|1|2": {
+            "itemId": "x", "ep": 2, "time": 10, "duration": 100, "updated": 1}}})[0], 200)
+        self.assertEqual(server.read_state("convidado")["progress"]["x|1|2"]["time"], 42)
+        self.assertEqual(server.read_state("leonardo")["progress"]["x|1|2"]["time"], 10)
+        # Nova sessao (simula reinicio): dados continuam no disco.
+        g2 = Client()
+        self.assertEqual(g2.login("convidado", GUEST_PASS)[0], 200)
+        status, _, data = g2.request("GET", "/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["progress"]["x|1|2"]["time"], 42)
+
+    def test_logout_e_troca_de_senha_encerram_sessao(self):
+        c = self.admin()
+        self.assertEqual(c.request("POST", "/api/account/password", {
+            "current": "errada", "new": "outra-senha-longa"})[0], 400)
+        self.assertEqual(c.request("POST", "/api/account/password", {
+            "current": ADMIN_PASS, "new": "nova-senha-longa"})[0], 200)
+        self.assertEqual(c.request("GET", "/api/auth/me")[0], 401)
+        auth.set_password("leonardo", ADMIN_PASS)  # restaura para os outros testes
+        c2 = self.admin()
+        self.assertEqual(c2.request("POST", "/api/logout", {})[0], 200)
+        self.assertEqual(c2.request("GET", "/api/auth/me")[0], 401)
+
+    def test_bloqueio_apos_falhas_sem_revelar_usuario(self):
+        mensagens = []
+        for user in ("leonardo", "inexistente"):
+            c = Client()
+            c.fetch_csrf()
+            for _ in range(5):
+                status, _, data = c.request("POST", "/api/login", {
+                    "username": user, "password": "senha-errada"})
+                self.assertEqual(status, 401)
+            mensagens.append(data["error"])
+        self.assertEqual(mensagens[0], mensagens[1])
+        self.assertGreater(auth.get_user("leonardo")["locked_until"], 0)
+        auth.set_disabled("leonardo", False)
+
+    def test_admin_pode_bloquear_e_nao_se_bloqueia(self):
+        self.guest()
+        a = self.admin()
+        self.assertEqual(a.request("POST", "/api/admin/users/state", {
+            "id": "leonardo", "disabled": True})[0], 400)
+        self.assertEqual(a.request("POST", "/api/admin/users/role", {
+            "id": "leonardo", "role": "guest"})[0], 400)
+        self.assertEqual(a.request("POST", "/api/admin/users/state", {
+            "id": "convidado", "disabled": True})[0], 200)
+        g = Client()
+        self.assertEqual(g.login("convidado", GUEST_PASS)[0], 401)
+        self.assertEqual(a.request("POST", "/api/admin/users/state", {
+            "id": "convidado", "disabled": False})[0], 200)
+
+    def test_ssrf_e_hosts_privados_bloqueados(self):
+        import ipaddress
+        for url in ("http://127.0.0.1/x", "http://169.254.169.254/latest/meta-data/",
+                    "https://10.0.0.5/", "https://localhost/x"):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    netguard.validate_url(url, "asset")
+        with self.assertRaises(ValueError):
+            netguard.validate_host("metadata.google.internal", "asset")
+        self.assertTrue(netguard._ip_blocked(ipaddress.ip_address("169.254.169.254")))
+        # Host publico mas nao cadastrado tambem e recusado.
+        with self.assertRaises(ValueError):
+            netguard.validate_url("https://example.com/x", "asset", resolve=False)
+
+    def test_static_e_path_traversal(self):
+        c = Client()
+        status, _, _ = c.request("GET", "/")
+        self.assertEqual(status, 200)
+        status, _, _ = c.request("GET", "/app.js")
+        self.assertEqual(status, 200)
+        status, _, _ = c.request("GET", "/../auth.py")
+        self.assertEqual(status, 404)
+
+    def test_formulario_criar_usuario_identifica_campo_senha(self):
+        html = (server.STATIC / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<label for="newUserPass">Senha</label>', html)
+        self.assertIn('id="newUserPass"', html)
+        self.assertIn('autocomplete="new-password"', html)
+
+    def test_reload_exige_post_e_sessao(self):
+        c = self.admin()
+        self.assertEqual(c.request("GET", "/api/reload")[0], 404)
+        self.assertEqual(c.request("POST", "/api/reload", {})[0], 200)
+
+    def test_media_e_image_exigem_sessao(self):
+        c = Client()
+        for path in ("/media?url=https%3A%2F%2Fsite.teste%2Fseg.ts&host=site.teste",
+                     "/image?url=https%3A%2F%2Fsite.teste%2Fcover.jpg"):
+            with self.subTest(path=path):
+                status, _, data = c.request("GET", path)
+                self.assertEqual(status, 401)
+                self.assertIn("Entre", data["error"])
+
+    def test_image_proxy_envia_user_agent_e_referer_do_site(self):
+        c = self.admin()
+        target = "https://site.teste/cover.jpg"
+        url = ("/image?url=" + urllib.parse.quote(target, safe="")
+               + "&host=" + urllib.parse.quote("site.teste", safe=""))
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+        captured = {}
+
+        def fake_get(url, timeout=20, headers=None, purpose="asset"):
+            captured["headers"] = dict(headers or {})
+            return b"\x89PNG\r\n\x1a\n", {"Content-Type": "image/png"}, url
+
+        with patch.object(netguard, "_resolve", return_value=fake_ip), \
+             patch.object(netguard, "get", side_effect=fake_get):
+            status, _, _ = c.request("GET", url)
+        self.assertEqual(status, 200)
+        self.assertEqual(captured["headers"]["User-Agent"], server.UA)
+        self.assertEqual(captured["headers"]["Referer"], "https://site.teste/")
+        self.assertEqual(captured["headers"]["Origin"], "https://site.teste")
+        self.assertEqual(server._image_cache.stats()["entries"], 1)
+        self.assertLessEqual(server._image_cache.stats()["estimated_bytes"],
+                             server._image_cache.max_bytes)
+
+    def test_media_bloqueia_content_type_fora_da_allowlist(self):
+        c = self.admin()
+        target = "https://site.teste/seg.ts"
+        url = "/media?url=" + urllib.parse.quote(target, safe="") + "&host=site.teste"
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+        with patch.object(netguard, "_resolve", return_value=fake_ip), \
+             patch.object(server, "_fetch_asset", return_value=(
+                b"<html>malicioso</html>", {"Content-Type": "text/html"}, target)):
+            status, _, data = c.request("GET", url)
+        self.assertEqual(status, 400)
+        self.assertIn("midia", data["error"])
+
+    def test_media_hls_reescreve_segmentos_e_mantem_nosniff(self):
+        c = self.admin()
+        target = "https://site.teste/lista.m3u8"
+        url = "/media?url=" + urllib.parse.quote(target, safe="") + "&host=site.teste"
+        playlist = b"#EXTM3U\n#EXT-X-VERSION:3\nhttps://site.teste/seg1.ts\n"
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+        with patch.object(netguard, "_resolve", return_value=fake_ip), \
+             patch.object(server, "_fetch_asset", return_value=(
+                playlist, {"Content-Type": "application/vnd.apple.mpegurl"}, target)):
+            status, _, _ = c.request("GET", url)
+        self.assertEqual(status, 200)
+        self.assertIn(b"/media?url=", c.last_raw)
+        self.assertNotIn(b"https://site.teste/seg1.ts", c.last_raw)
+        self.assertTrue(any(k.lower() == "x-content-type-options" and v == "nosniff"
+                            for k, v in c.last_headers))
+
+    def test_media_aceita_token_cast_sem_sessao_mas_nao_abre_api(self):
+        c = Client()
+        token = auth.create_cast_token("leonardo")
+        target = "https://site.teste/seg.ts"
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+        url = ("/media?url=" + urllib.parse.quote(target, safe="")
+               + "&host=site.teste&cast=" + urllib.parse.quote(token, safe=""))
+        with patch.object(netguard, "_resolve", return_value=fake_ip), \
+             patch.object(server, "_fetch_asset", return_value=(
+                b"segmento", {"Content-Type": "video/mp2t"}, target)):
+            status, _, _ = c.request("GET", url)
+        self.assertEqual(status, 200)
+        self.assertEqual(c.last_raw, b"segmento")
+        self.assertTrue(any(k.lower() == "access-control-allow-origin" and v == "*"
+                            for k, v in c.last_headers))
+        # O mesmo token nao pode ser usado nas rotas privadas normais.
+        self.assertEqual(c.request("GET", "/api/state?cast=" + token)[0], 401)
+        self.assertEqual(c.request("GET", "/image?url=https%3A%2F%2Fsite.teste%2Fa.jpg&cast=" + token)[0], 401)
+        # Token invalido tambem nao abre /media.
+        bad = ("/media?url=" + urllib.parse.quote(target, safe="")
+               + "&host=site.teste&cast=invalido")
+        self.assertEqual(c.request("GET", bad)[0], 401)
+
+    def test_media_responde_preflight_cors_do_chromecast(self):
+        c = Client()
+        status, headers, _ = c.request("OPTIONS", self._media_url("https://site.teste/lista.m3u8"))
+        self.assertEqual(status, 204)
+        got = {k.lower(): v for k, v in headers}
+        self.assertEqual(got.get("access-control-allow-origin"), "*")
+        self.assertIn("GET", got.get("access-control-allow-methods", ""))
+        self.assertIn("Range", got.get("access-control-allow-headers", ""))
+        self.assertEqual(c.request("OPTIONS", "/api/state")[0], 404)
+
+    def test_media_hls_cast_propaga_token_atual_para_cada_requisicao(self):
+        c = Client()
+        target = "https://site.teste/lista.m3u8"
+        playlist = (b"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://site.teste/key.bin\"\n"
+                    b"https://site.teste/seg1.ts\n")
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+        first = auth.create_cast_token("leonardo")
+        second = auth.create_cast_token("leonardo")
+        with patch.object(netguard, "_resolve", return_value=fake_ip), \
+             patch.object(server, "_fetch_asset", return_value=(
+                playlist, {"Content-Type": "application/vnd.apple.mpegurl"}, target)):
+            base = ("/media?url=" + urllib.parse.quote(target, safe="")
+                    + "&host=site.teste&cast=")
+            self.assertEqual(c.request("GET", base + first)[0], 200)
+            first_body = c.last_raw
+            self.assertEqual(c.request("GET", base + second)[0], 200)
+            second_body = c.last_raw
+        self.assertIn(("cast=" + first).encode(), first_body)
+        self.assertIn(("cast=" + second).encode(), second_body)
+        self.assertNotIn(("cast=" + first).encode(), second_body)
+        self.assertIn(b"URI=\"/media?url=", first_body)
+
+    def test_cast_prepare_exige_sessao(self):
+        c = Client()
+        status, _, _ = c.request("POST", "/api/cast/prepare", {
+            "host": "site.teste", "param": "serie-1", "ep": 1})
+        self.assertEqual(status, 401)
+
+    def test_cast_prepare_devolve_url_assinada_do_episodio(self):
+        c = self.admin()
+        episode = {"sources": [
+            {"url": "https://site.teste/lista.m3u8", "label": "720p", "rank": 0},
+            {"url": "https://site.teste/lista-360.m3u8", "label": "360p", "rank": 2},
+        ], "subtitles": []}
+        with patch.object(server, "build_episode", return_value=episode), \
+             patch.object(netguard, "_resolve", return_value=[
+                 ipaddress.ip_address("93.184.216.34")]):
+            status, _, data = c.request("POST", "/api/cast/prepare", {
+                "host": "site.teste", "param": "serie-1", "ep": 2,
+                "movie": False, "quality": "360p"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["url"].startswith("/media?"))
+        self.assertEqual(data["contentType"], "application/x-mpegURL")
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(data["url"]).query)
+        self.assertIn("lista-360.m3u8", query["url"][0])
+        self.assertTrue(auth.verify_cast_token(query["cast"][0]))
+
+    def test_cast_token_expirado_e_usuario_desabilitado_sao_rejeitados(self):
+        token = auth.create_cast_token("leonardo")
+        future = int(time.time()) + auth.CAST_TOKEN_TTL + 10
+        with patch.object(auth.time, "time", return_value=future):
+            self.assertIsNone(auth.verify_cast_token(token))
+        self.assertTrue(auth.verify_cast_token(token))
+        try:
+            auth.set_disabled("leonardo", True)
+            self.assertIsNone(auth.verify_cast_token(token))
+        finally:
+            auth.set_disabled("leonardo", False)
+
+    def test_update_state_concorrente_preserva_todos_os_aparelhos(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(
+                lambda i: server.update_state(
+                    {"progress": {"k%d" % i: {"updated": i, "time": i}}}, "leonardo"),
+                range(12)))
+        self.assertEqual(len(server.read_state("leonardo")["progress"]), 12)
+
+    def test_csrf_no_corpo_e_aceito_no_beacon(self):
+        c = self.admin()
+        status, _, _ = c.request("POST", "/api/state", {
+            "favorites": ["do-beacon"], "_csrf": c.csrf},
+            extra_headers={"X-CSRF-Token": ""})
+        self.assertEqual(status, 200)
+        self.assertEqual(server.read_state("leonardo")["favorites"], ["do-beacon"])
+
+    def test_me_devolve_csrf_da_sessao(self):
+        c = self.admin()
+        status, _, data = c.request("GET", "/api/auth/me")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["csrf"], c.csrf)
+
+    def test_xff_so_e_confiado_de_proxy_listado(self):
+        with patch.dict(os.environ, {"LYPLAY_TRUSTED_PROXIES": "127.0.0.1"}):
+            def shim(remote, xff):
+                return wsgi.RequestShim({
+                    "REQUEST_METHOD": "GET", "PATH_INFO": "/", "QUERY_STRING": "",
+                    "REMOTE_ADDR": remote, "HTTP_X_FORWARDED_FOR": xff,
+                    "wsgi.input": io.BytesIO(b""),
+                }).client_ip
+            self.assertEqual(shim("203.0.113.9", "198.51.100.7"), "203.0.113.9")
+            self.assertEqual(shim("127.0.0.1", "198.51.100.7, 10.0.0.2"), "198.51.100.7")
+            self.assertEqual(shim("127.0.0.1", "198.51.100.7"), "198.51.100.7")
+
+    def test_x_forwarded_proto_do_cliente_e_ignorado(self):
+        class Fake:
+            headers = {"X-Forwarded-Proto": "https"}
+            url_scheme = "http"
+
+        with patch.object(auth, "_secure_override", "auto"):
+            self.assertFalse(auth.request_is_secure(Fake()))
+            Fake.url_scheme = "https"
+            self.assertTrue(auth.request_is_secure(Fake()))
+
+    # ---------------- Etapa 0: instrumentacao e contratos futuros ----------------
+    #
+    # Os testes abaixo verificam a instrumentacao somente-leitura e documentam
+    # o comportamento que as proximas etapas devem implementar. Enquanto a
+    # correcao nao existe, o teste futuro e marcado como skip (nunca falha).
+
+    def test_snapshot_do_cache_registra_entradas_e_bytes_sem_conteudo(self):
+        diagnostics.reset_metrics()
+        server.cached("teste:diagnostico", 60, lambda: b"x" * 4096)
+        snapshot = diagnostics.snapshot()
+        stats = snapshot["caches"]["server._cache"]
+        self.assertGreaterEqual(stats["entries"], 1)
+        self.assertGreaterEqual(stats["estimated_bytes"], 4096)
+        # O snapshot agrega apenas tamanhos: nunca repete chave/valor do cache.
+        self.assertNotIn("teste:diagnostico", repr(snapshot))
+
+    def test_cache_expira_apos_o_ttl_e_refaz_a_consulta(self):
+        calls = []
+
+        def load():
+            calls.append(1)
+            return b"valor-%d" % len(calls)
+
+        key = "teste:ttl"
+        self.assertEqual(server.cached(key, 60, load), b"valor-1")
+        self.assertEqual(server.cached(key, 60, load), b"valor-1")
+        # Substitui por uma entrada ja vencida para simular o TTL esgotado.
+        self.assertTrue(server._cache.set(key, b"valor-1", ttl=0))
+        self.assertEqual(server.cached(key, 60, load), b"valor-2")
+        self.assertEqual(len(calls), 2)
+
+    def test_snapshot_de_cache_cresce_com_os_bytes_armazenados(self):
+        base = diagnostics.cache_stats(server._cache)["estimated_bytes"]
+        server.cached("teste:pequeno", 60, lambda: b"a" * 1000)
+        pequeno = diagnostics.cache_stats(server._cache)["estimated_bytes"]
+        server.cached("teste:grande", 60, lambda: b"b" * 50000)
+        grande = diagnostics.cache_stats(server._cache)["estimated_bytes"]
+        self.assertGreaterEqual(pequeno - base, 1000)
+        self.assertGreaterEqual(grande - pequeno, 40000)
+
+    def test_cache_respeita_limite_de_bytes_quando_implementado(self):
+        limite = getattr(server, "CACHE_MAX_BYTES", None)
+        if limite is None:
+            self.skipTest("orcamento de cache por bytes ainda nao existe (Etapa 2)")
+        server.cached("teste:grande", 60, lambda: b"x" * (limite + 1))
+        total = diagnostics.cache_stats(server._cache)["estimated_bytes"]
+        self.assertLessEqual(total, limite)
+
+    def test_caches_tem_orcamentos_separados_por_finalidade(self):
+        for cache in (server._cache, server._media_cache,
+                      server._rewritten, server._image_cache):
+            self.assertIsInstance(cache, bytecache.ByteBudgetCache)
+        self.assertEqual(server._cache.max_bytes, server.CACHE_META_MAX_BYTES)
+        self.assertEqual(server._media_cache.max_bytes,
+                         server.CACHE_MEDIA_MAX_BYTES)
+        self.assertEqual(server._image_cache.max_bytes,
+                         server.CACHE_IMAGE_MAX_BYTES)
+        self.assertEqual(server._rewritten.max_bytes,
+                         server.CACHE_PLAYLIST_MAX_BYTES)
+
+    def test_cached_roteia_midia_para_o_cache_de_midia(self):
+        server.cached("media:teste:rota", 60, lambda: b"m" * 2048)
+        self.assertIsNone(server._cache.get("media:teste:rota"))
+        self.assertEqual(server._media_cache.get("media:teste:rota"), b"m" * 2048)
+        self.assertGreaterEqual(
+            diagnostics.snapshot()["caches"]["server._media_cache"]["entries"], 1)
+
+    def test_playlist_hdntl_mapeia_segmentos_e_nao_prende_token_antigo(self):
+        c = self.admin()
+        playlist_url = "https://site.teste/lista.m3u8"
+        seg_url = "https://cdn.teste/seg1.ts?hdntl=token-antigo"
+        playlist = ("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+                    + seg_url + "\n").encode()
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+
+        def fake_fetch(url, host, timeout=30):
+            if url == playlist_url:
+                return (playlist,
+                        {"Content-Type": "application/vnd.apple.mpegurl"},
+                        playlist_url)
+            if url == seg_url:
+                return b"segmento-novo", {"Content-Type": "video/mp2t"}, seg_url
+            raise AssertionError("URL inesperada: " + url)
+
+        with patch.object(netguard, "_resolve", return_value=fake_ip), \
+             patch.object(server, "_fetch_asset", side_effect=fake_fetch):
+            status, _, _ = c.request(
+                "GET", "/media?url=" + urllib.parse.quote(playlist_url, safe="")
+                + "&host=site.teste")
+            self.assertEqual(status, 200)
+            self.assertEqual(server._rewritten.get(seg_url), playlist_url)
+            self.assertGreaterEqual(server._rewritten.stats()["entries"], 1)
+
+            # Mesmo apos a eviccao/limpeza do mapa, o segmento e buscado de novo
+            # em vez de reutilizar um token antigo preso na memoria.
+            server._rewritten.clear()
+            status, _, _ = c.request(
+                "GET", "/media?url=" + urllib.parse.quote(seg_url, safe="")
+                + "&host=site.teste")
+        self.assertEqual(status, 200)
+        self.assertEqual(c.last_raw, b"segmento-novo")
+
+    def test_gauge_de_rate_hits_conta_apenas_chaves(self):
+        auth._rate_hits.clear()
+        self.assertTrue(auth.rate_limit("teste:gauge:1", 5, 60))
+        self.assertTrue(auth.rate_limit("teste:gauge:2", 5, 60))
+        snapshot = diagnostics.snapshot()
+        self.assertEqual(snapshot["gauges"]["auth.rate_hits_keys"], 2)
+        self.assertNotIn("teste:gauge:1", repr(snapshot))
+
+    def test_persistencia_registra_metricas_de_lock(self):
+        diagnostics.reset_metrics()
+        for i in range(3):
+            server.update_state(
+                {"progress": {"lock%d" % i: {"updated": i, "time": i}}}, "leonardo")
+        locks = diagnostics.snapshot()["locks"]
+        self.assertGreaterEqual(locks["count"], 3)
+        self.assertGreaterEqual(locks["wait_total_s"], 0.0)
+        self.assertGreater(locks["hold_total_s"], 0.0)
+        self.assertGreaterEqual(locks["hold_max_s"], locks["hold_total_s"] / locks["count"])
+
+    def test_autenticacao_registra_metricas_de_scrypt(self):
+        diagnostics.reset_metrics()
+        stored = auth.hash_password("senha-de-diagnostico-longa")
+        self.assertTrue(stored.startswith("scrypt$"))
+        self.assertTrue(auth.verify_password(stored, "senha-de-diagnostico-longa"))
+        self.assertFalse(auth.verify_password(stored, "senha-errada-longa"))
+        scrypt = diagnostics.snapshot()["scrypt"]
+        self.assertEqual(scrypt["count"], 3)  # 1 hash + 2 verificacoes
+        self.assertEqual(scrypt["active"], 0)
+        self.assertGreaterEqual(scrypt["max_active"], 1)
+        self.assertGreater(scrypt["total_s"], 0)
+        self.assertNotIn("senha-de-diagnostico-longa", repr(scrypt))
+
+    def test_scrypt_concorrente_registra_pico_sem_travar(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        diagnostics.reset_metrics()
+        senhas = ["senha-concorrente-%d" % i for i in range(4)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(auth.hash_password, senhas))
+        self.assertTrue(all(item.startswith("scrypt$") for item in results))
+        scrypt = diagnostics.snapshot()["scrypt"]
+        self.assertEqual(scrypt["count"], 4)
+        self.assertEqual(scrypt["active"], 0)
+        self.assertGreaterEqual(scrypt["max_active"], 1)
+
+    def test_scrypt_respeita_limite_de_concorrencia_quando_implementado(self):
+        limite = getattr(auth, "SCRYPT_MAX_CONCURRENT", None)
+        if limite is None:
+            self.skipTest("limite de concorrencia scrypt ainda nao existe (Etapa 3)")
+        from concurrent.futures import ThreadPoolExecutor
+
+        diagnostics.reset_metrics()
+        with ThreadPoolExecutor(max_workers=max(4, limite + 2)) as pool:
+            list(pool.map(auth.hash_password,
+                          ["senha-limite-%d" % i for i in range(limite + 2)]))
+        self.assertLessEqual(diagnostics.snapshot()["scrypt"]["max_active"], limite)
+
+    def _media_url(self, target):
+        return ("/media?url=" + urllib.parse.quote(target, safe="")
+                + "&host=" + urllib.parse.quote("site.teste", safe=""))
+
+    def _patched_media(self, target, payload, ctype="video/mp2t"):
+        fake_ip = [ipaddress.ip_address("93.184.216.34")]
+        return (
+            patch.object(netguard, "_resolve", return_value=fake_ip),
+            patch.object(server, "_fetch_asset", return_value=(
+                payload, {"Content-Type": ctype}, target)),
+        )
+
+    def test_media_sem_range_responde_200_com_corpo_completo(self):
+        c = self.admin()
+        target = "https://site.teste/seg.ts"
+        payload = b"segmento-de-teste" * 10
+        resolve, fetch = self._patched_media(target, payload)
+        with resolve, fetch:
+            status, headers, _ = c.request("GET", self._media_url(target))
+        self.assertEqual(status, 200)
+        self.assertEqual(c.last_raw, payload)
+        header_map = {k.lower(): v for k, v in headers}
+        self.assertEqual(header_map["content-length"], str(len(payload)))
+
+    def test_media_head_devolve_cabecalhos_sem_corpo(self):
+        c = self.admin()
+        target = "https://site.teste/seg.ts"
+        payload = b"segmento-head" * 4
+        resolve, fetch = self._patched_media(target, payload)
+        with resolve, fetch:
+            status, headers, _ = c.request("HEAD", self._media_url(target))
+        self.assertEqual(status, 200)
+        self.assertEqual(c.last_raw, b"")
+        header_map = {k.lower(): v for k, v in headers}
+        self.assertEqual(header_map["content-length"], str(len(payload)))
+
+    def test_media_range_206_quando_implementado(self):
+        c = self.admin()
+        target = "https://site.teste/seg.ts"
+        payload = b"0123456789"
+        resolve, fetch = self._patched_media(target, payload)
+        with resolve, fetch:
+            status, headers, _ = c.request(
+                "GET", self._media_url(target),
+                extra_headers={"Range": "bytes=2-5"})
+        if status == 200:
+            self.skipTest("Range HTTP ainda nao implementado (Etapa 5)")
+        self.assertEqual(status, 206)
+        self.assertEqual(c.last_raw, payload[2:6])
+        header_map = {k.lower(): v for k, v in headers}
+        self.assertIn("bytes 2-5/", header_map["content-range"])
+
+    def test_media_range_invalido_416_quando_implementado(self):
+        c = self.admin()
+        target = "https://site.teste/seg.ts"
+        resolve, fetch = self._patched_media(target, b"0123456789")
+        with resolve, fetch:
+            status, _, _ = c.request(
+                "GET", self._media_url(target),
+                extra_headers={"Range": "bytes=9999-"})
+        if status == 200:
+            self.skipTest("Range HTTP ainda nao implementado (Etapa 5)")
+        self.assertEqual(status, 416)
+
+    def _start_local_server(self, handler_class=None):
+        """Sobe um servidor real apenas em 127.0.0.1, em porta efemera."""
+        srv = server.LyPlayHTTPServer(
+            ("127.0.0.1", 0), handler_class or _QuietHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        # addCleanup e LIFO: shutdown, server_close e join da thread.
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, thread
+
+    def test_servidor_define_timeout_de_conexao_ociosa(self):
+        self.assertEqual(server.IDLE_TIMEOUT, 60)
+        self.assertEqual(server.Handler.timeout, 60)
+
+    def test_servidor_configura_backlog_e_threads_daemon(self):
+        self.assertEqual(server.REQUEST_QUEUE_SIZE, 128)
+        self.assertEqual(server.LyPlayHTTPServer.request_queue_size, 128)
+        self.assertTrue(server.LyPlayHTTPServer.daemon_threads)
+
+    def test_bind_padrao_e_loopback(self):
+        self.assertEqual(server.DEFAULT_BIND, "127.0.0.1")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LYPLAY_BIND", None)
+            self.assertEqual(server.resolve_bind(), "127.0.0.1")
+        self.assertTrue(server.bind_is_loopback("127.0.0.1"))
+        self.assertTrue(server.bind_is_loopback("localhost"))
+        self.assertTrue(server.bind_is_loopback("::1"))
+
+    def test_bind_explicito_0_0_0_0_e_respeitado(self):
+        with patch.dict(os.environ, {"LYPLAY_BIND": "0.0.0.0"}):
+            self.assertEqual(server.resolve_bind(), "0.0.0.0")
+        self.assertEqual(server.resolve_bind("0.0.0.0"), "0.0.0.0")
+        self.assertFalse(server.bind_is_loopback("0.0.0.0"))
+        self.assertFalse(server.bind_is_loopback("::"))
+
+    def test_aviso_de_bind_publico(self):
+        aviso = server.bind_warning("0.0.0.0")
+        self.assertIsNotNone(aviso)
+        self.assertIn("AVISO", aviso)
+        self.assertIn("0.0.0.0", aviso)
+        self.assertIsNone(server.bind_warning("127.0.0.1"))
+        self.assertIsNone(server.bind_warning("::1"))
+
+    def test_servidor_local_atende_requisicao_http(self):
+        srv, _ = self._start_local_server()
+        self.assertEqual(srv.request_queue_size, 128)
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", srv.server_address[1], timeout=3)
+        try:
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            body = response.read()
+            status = response.status
+            ctype = response.getheader("Content-Type", "")
+        finally:
+            conn.close()
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", ctype)
+        self.assertTrue(body)
+
+    def test_conexao_ociosa_e_encerrada_pelo_timeout(self):
+        class FastHandler(_QuietHandler):
+            timeout = 0.2
+
+        srv, serve_thread = self._start_local_server(FastHandler)
+        sock = socket.create_connection(
+            ("127.0.0.1", srv.server_address[1]), timeout=2)
+        try:
+            sock.settimeout(2)
+            started = time.monotonic()
+            self.assertEqual(sock.recv(1), b"")
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 2)
+        finally:
+            sock.close()
+        srv.shutdown()
+        srv.server_close()
+        serve_thread.join(2)
+        self.assertFalse(serve_thread.is_alive())
+
+
+class MigrationTests(unittest.TestCase):
+    """Migracao do catalogo: integral, com backup e sem sobrescrever nada."""
+
+    SAMPLE = (b"# catalogo de teste\r\n"
+              b"https://site.teste/pt/detail/a/1\r\n"
+              b"\r\n"
+              b"https://site.teste/pt/detail/b/1\r\n")
+
+    def setUp(self):
+        # A classe de testes anterior remove TMP ao finalizar; recriamos o
+        # diretorio para que storage.file_lock() tenha onde gravar o lock.
+        DATA.mkdir(parents=True, exist_ok=True)
+
+    def _prepare(self, source_bytes, existing_dest=None):
+        tmp = Path(tempfile.mkdtemp(prefix="lyplay-migrate-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = tmp / "origem-links.txt"
+        src.write_bytes(source_bytes)
+        dst = tmp / "destino" / "links.txt"
+        dst.parent.mkdir()
+        if existing_dest is not None:
+            dst.write_bytes(existing_dest)
+        backups = tmp / "backups"
+        env = patch.dict(os.environ, {"LYPLAY_BACKUP_DIR": str(backups)})
+        env.start()
+        self.addCleanup(env.stop)
+        patched = patch.object(server, "LINKS_FILE", dst)
+        patched.start()
+        self.addCleanup(patched.stop)
+        return src, dst, backups
+
+    def test_migra_byte_a_byte_com_backup(self):
+        src, dst, backups = self._prepare(self.SAMPLE)
+        result = server.migrate_links(str(src))
+        self.assertEqual(result["status"], "migrated")
+        self.assertEqual(result["entries"], 2)  # comentario e linha vazia nao contam
+        self.assertEqual(dst.read_bytes(), self.SAMPLE)  # CRLF preservado
+        self.assertEqual(src.read_bytes(), self.SAMPLE)  # origem intacta
+        saved = list(backups.glob("*.bak"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].read_bytes(), self.SAMPLE)
+
+    def test_destino_existente_nunca_e_sobrescrito(self):
+        atual = b"https://site.teste/pt/detail/ja-existe/1\n"
+        src, dst, backups = self._prepare(self.SAMPLE, existing_dest=atual)
+        result = server.migrate_links(str(src))
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["reason"], "destino-existente")
+        self.assertEqual(dst.read_bytes(), atual)
+        self.assertEqual(src.read_bytes(), self.SAMPLE)
+        self.assertFalse(backups.exists())  # nao houve migracao: sem backup
+
+    def test_origem_ausente_nao_cria_destino(self):
+        src, dst, backups = self._prepare(self.SAMPLE)
+        src.unlink()
+        with self.assertRaises(FileNotFoundError):
+            server.migrate_links(str(src))
+        self.assertFalse(dst.exists())
+        self.assertFalse(backups.exists())
+
+    def test_cli_nao_imprime_conteudo_dos_links(self):
+        src, dst, _ = self._prepare(self.SAMPLE)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = server.migrate_cli(["--from", str(src)])
+        self.assertEqual(code, 0)
+        self.assertEqual(dst.read_bytes(), self.SAMPLE)
+        self.assertNotIn("site.teste", out.getvalue() + err.getvalue())
+        self.assertIn("2 links", out.getvalue())
+
+    def test_redact_mascara_urls_soltas_nos_logs(self):
+        masked = server.redact("erro https://site.teste/pt/detail/x/1?token=abc")
+        self.assertNotIn("site.teste", masked)
+        self.assertIn("[link-redacted]", masked)
+        cast_masked = server.redact("/media?url=x&cast=segredo-do-chromecast")
+        self.assertNotIn("segredo-do-chromecast", cast_masked)
+        self.assertIn("cast=[redacted]", cast_masked)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,39 +1,27 @@
 /* LYPlay - frontend */
 const $ = (s, r = document) => r.querySelector(s);
-const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const $$ = (s, r = document) => Array.prototype.slice.call((r || document).querySelectorAll(s));
 
 const store = {
   get(key, def) {
-    try { return JSON.parse(localStorage.getItem('lyplay:' + key)) ?? def; }
-    catch { return def; }
+    try {
+      const value = JSON.parse(localStorage.getItem('lyplay:' + key));
+      return value === null || value === undefined ? def : value;
+    } catch (e) { return def; }
   },
-  set(key, val) { localStorage.setItem('lyplay:' + key, JSON.stringify(val)); }
+  set(key, val) {
+    try { localStorage.setItem('lyplay:' + key, JSON.stringify(val)); }
+    catch (e) { /* localStorage cheio/desligado: nao pode quebrar a pagina */ }
+  }
 };
 
-/* Perfis sem login: Leonardo, Yasmin e Casal. A aba guarda o perfil ativo em
-   sessionStorage (cada aba pode ter um perfil); localStorage guarda so o ultimo
-   usado, para abas novas heredarem. */
-const DEFAULT_USERS = [
-  { id: 'leonardo', name: 'Leonardo' },
-  { id: 'yasmin', name: 'Yasmin' },
-  { id: 'casal', name: 'Casal' }
-];
-let users = DEFAULT_USERS.slice();
-function initialUser() {
-  const urlUser = new URLSearchParams(location.search).get('user');
-  const raw = urlUser || sessionStorage.getItem('lyplay:tabUser')
-    || localStorage.getItem('lyplay:user') || 'leonardo';
-  return users.some(u => u.id === raw) ? raw : 'leonardo';
-}
-let currentUser = initialUser();
-sessionStorage.setItem('lyplay:tabUser', currentUser);
-localStorage.setItem('lyplay:user', currentUser);
-
-function userName(id = currentUser) {
-  return users.find(u => u.id === id)?.name || 'Leonardo';
-}
-function withUser(path) {
-  return path + (path.includes('?') ? '&' : '?') + 'user=' + encodeURIComponent(currentUser);
+/* Sessao autenticada: a identidade vem do cookie HttpOnly, nunca do navegador. */
+let me = null;
+function userName() { return (me && me.name) || 'Usuário'; }
+function isAdmin() { return !!(me && me.role === 'admin'); }
+function csrfToken() {
+  const m = document.cookie.match(/(?:^|; )lyplay_csrf=([^;]+)/);
+  return (m ? decodeURIComponent(m[1]) : '') || (me && me.csrf) || '';
 }
 
 /* Progresso e favoritos ficam no SERVIDOR, separados por perfil. */
@@ -51,13 +39,14 @@ async function loadState() {
 
 async function migrateLocalState() {
   // O localStorage antigo pertence ao perfil original (Leonardo).
-  if (currentUser !== 'leonardo' || store.get('stateMigrated', false)) return;
+  if (!me || me.id !== 'leonardo' || store.get('stateMigrated', false)) return;
   const localP = store.get('progress', {}) || {};
   const localF = store.get('favorites', []) || [];
   const changes = {};
   const merged = {};
   let hasProgress = false;
-  for (const [key, val] of Object.entries(localP)) {
+  for (const key of Object.keys(localP)) {
+    const val = localP[key];
     const atual = appState.progress[key];
     if (!atual || (val.updated || 0) > (atual.updated || 0)) {
       merged[key] = val; hasProgress = true;
@@ -69,30 +58,45 @@ async function migrateLocalState() {
     try {
       const data = await apiPost('/api/state', changes);
       appState = { progress: data.progress || {}, favorites: data.favorites || [] };
-    } catch (e) { /* mantem o que tinha se o servidor falhar */ }
+    } catch (e) { /* mantem o que tinha se o servidor falhar */ return; }
   }
   store.set('stateMigrated', true);
 }
 
 function saveProgressEntry(key, value) {
+  const anterior = appState.progress[key];
   appState.progress[key] = value;
-  return apiPost('/api/state', { progress: { [key]: value } }).catch(() => {});
+  return apiPost('/api/state', { progress: { [key]: value } }).catch(e => {
+    if (anterior === undefined) delete appState.progress[key];
+    else appState.progress[key] = anterior;
+    throw e;
+  });
 }
 
 function removeStateEntry(key) {
+  const anterior = appState.progress[key];
   delete appState.progress[key];
-  return apiPost('/api/state', { removeProgress: [key] }).catch(() => {});
+  return apiPost('/api/state', { removeProgress: [key] }).catch(e => {
+    if (anterior !== undefined) appState.progress[key] = anterior;
+    throw e;
+  });
 }
 
 function saveFavorites(favs) {
+  const anterior = appState.favorites;
   appState.favorites = favs;
-  return apiPost('/api/state', { favorites: favs }).catch(() => {});
+  return apiPost('/api/state', { favorites: favs }).catch(e => {
+    appState.favorites = anterior;
+    throw e;
+  });
 }
 
 function beaconState(changes) {
   try {
-    navigator.sendBeacon(withUser('/api/state'),
-      new Blob([JSON.stringify(changes)], { type: 'application/json' }));
+    // sendBeacon nao consegue enviar cabecalhos: o CSRF vai no corpo.
+    const payload = Object.assign({}, changes, { _csrf: csrfToken() });
+    navigator.sendBeacon('/api/state',
+      new Blob([JSON.stringify(payload)], { type: 'application/json' }));
   } catch (e) { /* sem beacon: o save periodico ja cobre */ }
 }
 
@@ -101,17 +105,23 @@ let ui = { tab: 'home', query: '', seasonParam: null };
 
 const state = {
   item: null, ep: 1, sources: [], subtitles: [], seasons: [], episodes: [],
-  quality: null, subtitle: '', player: null, saveTimer: null, lastSaved: 0
+  quality: null, subtitle: '', player: null, hls: null, saveTimer: null, lastSaved: 0
 };
 
 function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+/* Para strings dentro de atributos onclick="...": escapa o JS antes do HTML. */
+function js(s) {
+  return esc(String(s === null || s === undefined ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+    .replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n'));
+}
+function pad2(n) { return n < 10 ? '0' + n : String(n); }
 function fmtTime(s) {
   if (!isFinite(s) || s < 0) return '0:00';
   s = Math.floor(s);
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-  return (h ? h + ':' : '') + String(m).padStart(h ? 2 : 1, '0') + ':' + String(sec).padStart(2, '0');
+  return (h ? h + ':' : '') + (h ? pad2(m) : String(m)) + ':' + pad2(sec);
 }
 function pct(progress) {
   return appState.progress[progressKey(progress.itemId, progress.seasonParam, progress.ep)] || null;
@@ -125,12 +135,22 @@ function seasonOf(item, sp) {
   return (item.seasons || []).find(s => s.param === sp);
 }
 
-async function api(path) {
-  const r = await fetch(withUser(path), { headers: { 'X-LYPlay-User': currentUser } });
-  const j = await r.json();
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = csrfToken();
+  const r = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, { headers }));
+  if (r.status === 401 && path !== '/api/login') {
+    me = null;
+    appState = { progress: {}, favorites: [] };
+    library = [];
+    renderProfileButton();
+    showLogin('Sua sessão expirou. Entre novamente.');
+  }
+  let j = {};
+  try { j = await r.json(); } catch (e) { /* resposta vazia */ }
   if (!r.ok) {
     const err = new Error(j.error || 'Erro na requisição');
-    Object.assign(err, j);
+    Object.assign(err, j, { status: r.status });
     throw err;
   }
   return j;
@@ -142,10 +162,10 @@ async function loadLibrary(reload = false) {
   const main = $('#loading');
   main.classList.remove('hide');
   try {
-    const data = await api('/api/' + (reload ? 'reload' : 'library'));
+    const data = reload ? await apiPost('/api/reload') : await api('/api/library');
     library = data.items;
     store.set('library', library);
-    api('/api/links').then(l => store.set('hosts', [...new Set(l.links.map(u => new URL(u).host))])).catch(() => {});
+    api('/api/link-hosts').then(l => store.set('hosts', l.hosts || [])).catch(() => {});
     render();
   } catch (e) {
     library = store.get('library', []);
@@ -170,7 +190,7 @@ function isFinished(p) {
 
 function renderContinue() {
   const progress = appState.progress;
-  const entries = Object.entries(progress)
+  const entries = Object.keys(progress).map(key => [key, progress[key]])
     .filter(([, p]) => p.time > 5 && p.duration > 0 && !isFinished(p))
     .sort((a, b) => (b[1].updated || 0) - (a[1].updated || 0)).slice(0, 8);
   const sec = $('#continue');
@@ -181,28 +201,32 @@ function renderContinue() {
     const done = Math.min(100, Math.round(p.time / p.duration * 100));
     const epLabel = item.category === 'movie' ? 'Filme' : `Ep ${p.ep}`;
     const season = seasonOf(item, p.seasonParam);
-    return `<article class="continue-card" onclick="openDetail('${esc(item.id)}')">
+    return `<article class="continue-card" onclick="openDetail('${js(item.id)}')">
       <div class="continue-poster">
         ${posterHtml(item)}
-        <button class="playmini" onclick="event.stopPropagation();play('${esc(item.id)}', ${p.ep}, '${esc(p.seasonParam || '')}')">▶</button>
+        <button class="playmini" onclick="event.stopPropagation();play('${js(item.id)}', ${p.ep}, '${js(p.seasonParam || '')}')">▶</button>
       </div>
       <div class="continue-info">
         <b>${esc(titleOf(item))}</b>
         <small>${esc(season ? season.name + ' • ' : '')}${epLabel} • ${fmtTime(p.duration - p.time)} restantes</small>
         <div class="bar"><i style="width:${done}%"></i></div>
       </div>
-      <button class="x" title="Remover" onclick="event.stopPropagation();removeProgress('${esc(key)}')">×</button>
+      <button class="x" title="Remover" onclick="event.stopPropagation();removeProgress('${js(key)}')">×</button>
     </article>`;
   }).join('');
 }
 
-function imgUrl(src) {
-  // os sites bloqueiam <img> externo (hotlink); a imagem passa pelo nosso servidor
-  return src ? '/image?url=' + encodeURIComponent(src) : '';
+function imgUrl(src, host = '') {
+  // os sites bloqueiam <img> externo (hotlink); a imagem passa pelo nosso servidor.
+  // O host de origem ajuda a CDN a aceitar o Referer da capa.
+  if (!src) return '';
+  let url = '/image?url=' + encodeURIComponent(src);
+  if (host) url += '&host=' + encodeURIComponent(host);
+  return url;
 }
 
 function posterHtml(item, big = false) {
-  const src = imgUrl(item.cover || item.backdrop);
+  const src = imgUrl(item.cover || item.backdrop, item.host);
   const fail = `this.onerror=null;this.style.display='none';this.nextElementSibling.style.display='flex'`;
   return src
     ? `<img src="${esc(src)}" alt="" loading="lazy" onerror="${fail}"><div class="poster-fallback" style="display:none">${esc(titleOf(item).slice(0, 2).toUpperCase())}</div>`
@@ -214,16 +238,40 @@ function posterHtml(item, big = false) {
    nao serve, porque mistura legenda e quase todo titulo tem pt. */
 let filterPt = store.get('filterPt', false);
 
-/* Modo compacto manual: nao e salvo, entao ao recarregar volta ao layout normal. */
-let mobileMode = false;
-function toggleMobileMode() {
-  mobileMode = !mobileMode;
-  document.body.classList.toggle('mobile-mode', mobileMode);
+/* Layout: a escolha manual fica neste navegador (lyplay:layout) e prevalece
+   sobre a deteccao automatica pela largura da area de visualizacao. */
+let layoutInfo = window.LYPlayLayout
+  ? window.LYPlayLayout.initial
+  : { manual: null, detected: 'desktop', mode: 'desktop' };
+
+function syncLayoutButton() {
   const b = $('#mobileBtn');
-  b.classList.toggle('on', mobileMode);
-  b.setAttribute('aria-pressed', String(mobileMode));
+  if (!b) return;
+  const on = layoutInfo.mode === 'mobile';
+  b.classList.toggle('on', on);
+  b.setAttribute('aria-pressed', String(on));
+  b.title = on
+    ? 'Usar layout desktop neste navegador'
+    : 'Ativar layout compacto para celular neste navegador';
+  b.textContent = on ? '🖥 Desktop' : '📱 Celular';
+}
+
+function applyLayout() {
+  if (!window.LYPlayLayout) return layoutInfo;
+  layoutInfo = window.LYPlayLayout.apply();
+  syncLayoutButton();
   syncPlayerLayout();
-  toast(mobileMode ? 'Modo celular ligado' : 'Modo celular desligado');
+  return layoutInfo;
+}
+
+function toggleMobileMode() {
+  const atual = applyLayout().mode;
+  const proximo = atual === 'mobile' ? 'desktop' : 'mobile';
+  if (window.LYPlayLayout) window.LYPlayLayout.write(proximo);
+  applyLayout();
+  toast(proximo === 'mobile'
+    ? 'Modo celular ativado neste navegador'
+    : 'Modo desktop ativado neste navegador');
 }
 
 function hasPtAudio(item) {
@@ -247,12 +295,12 @@ async function renderGrid() {
   $('#resultCount').textContent = `${items.length} título${items.length === 1 ? '' : 's'}` + (filterPt ? ' · só áudio PT' : '');
   $('#grid').innerHTML = items.map(item => {
     const p = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
-    return `<article class="card" onclick="openDetail('${esc(item.id)}')">
+    return `<article class="card" onclick="openDetail('${js(item.id)}')">
       <div class="poster">
         ${posterHtml(item)}
         <span class="badge">${item.category === 'movie' ? 'FILME' : (item.anime ? 'ANIME' : 'SÉRIE')}</span>
         ${(item.langs || []).length ? `<span class="lang">${esc(item.langs.slice(0, 2).join(' · '))}</span>` : ''}
-        <button class="fav ${favs.includes(item.id) ? 'on' : ''}" title="Favorito" onclick="event.stopPropagation();toggleFav('${esc(item.id)}')">♥</button>
+        <button class="fav ${favs.includes(item.id) ? 'on' : ''}" title="Favorito" onclick="event.stopPropagation();toggleFav('${js(item.id)}')">♥</button>
         ${p && p.duration ? `<div class="cardbar"><i style="width:${Math.min(100, Math.round(p.time / p.duration * 100))}%"></i></div>` : ''}
       </div>
       <h3>${esc(titleOf(item))}</h3>
@@ -268,7 +316,7 @@ async function renderExplore() {
   $('#exploreHelp').classList.remove('hide');
   const box = $('#siteButtons');
   const hosts = store.get('hosts', []);
-  box.innerHTML = hosts.map(h => `<button class="sitebtn" onclick="openSiteSearch('${esc(h)}')">${esc(h)} ↗</button>`).join('');
+  box.innerHTML = hosts.map(h => `<button class="sitebtn" onclick="openSiteSearch('${js(h)}')">${esc(h)} ↗</button>`).join('');
   const q = ui.query.trim();
   $('#resultCount').textContent = q ? 'Buscando…' : 'Digite um nome para explorar';
   if (q.length < 2) {
@@ -283,7 +331,7 @@ async function renderExplore() {
     store.set('hosts', data.hosts || []);
     $('#resultCount').textContent = `${data.results.length} resultado(s)`;
     $('#grid').innerHTML = data.results.map(r => {
-      const src = imgUrl(r.cover);
+      const src = imgUrl(r.cover, r.host);
       const img = src
         ? `<img src="${esc(src)}" alt="" loading="lazy" onerror="this.style.display='none'">`
         : `<div class="poster-fallback">${esc((r.title || '').slice(0, 2).toUpperCase())}</div>`;
@@ -291,7 +339,7 @@ async function renderExplore() {
         <div class="poster">${img}<span class="badge">${r.category === 'movie' ? 'FILME' : 'SÉRIE'}</span></div>
         <h3>${esc(r.title)}</h3>
         <p>${esc(r.host)}${r.episodes ? ' · ' + r.episodes + ' eps' : ''}</p>
-        <button class="btn addbtn ${r.inLibrary ? 'done' : ''}" onclick="${r.inLibrary ? `openLibraryByParam('${esc(r.param)}','${esc(r.host)}')` : `pendingLink='${esc(r.url)}';addPendingLink()`}">
+        <button class="btn addbtn ${r.inLibrary ? 'done' : ''}" onclick="${r.inLibrary ? `openLibraryByParam('${js(r.param)}','${js(r.host)}')` : `pendingLink='${js(r.url)}';addPendingLink()`}">
           ${r.inLibrary ? '✓ Na biblioteca' : '+ Adicionar'}
         </button>
       </article>`;
@@ -317,36 +365,21 @@ async function addPendingLink() {
   pendingLink = null;
   toast('Adicionando à biblioteca…');
   try {
-    await apiPost('/api/links', { links: [url], append: true });
+    await apiPost('/api/links/append', { links: [url] });
     await loadLibrary(true);
     toast('Adicionado! Já está na sua biblioteca.');
   } catch (e) { toast('Erro: ' + e.message); }
 }
 
-async function apiPost(path, body) {
-  const r = await fetch(withUser(path), {
+async function apiPost(path, body = {}) {
+  return api(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-LYPlay-User': currentUser },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
-  const j = await r.json();
-  if (!r.ok) {
-    const err = new Error(j.error || 'Erro ao salvar');
-    Object.assign(err, j);
-    throw err;
-  }
-  return j;
 }
 
-/* ---------------- perfis ---------------- */
-
-async function loadUsers() {
-  try {
-    const d = await api('/api/users');
-    if (Array.isArray(d.users) && d.users.length) users = d.users;
-  } catch (e) { /* mantem a lista padrao */ }
-  renderProfileButton();
-}
+/* ---------------- conta / autenticacao ---------------- */
 
 function renderProfileButton() {
   const b = $('#profileBtn');
@@ -356,27 +389,168 @@ function renderProfileButton() {
 function renderProfileMenu() {
   const box = $('#profileMenu');
   if (!box) return;
-  box.innerHTML = users.map(u => `
-    <button class="${u.id === currentUser ? 'active' : ''}" onclick="setUser('${u.id}')">
-      👤 ${esc(u.name)} ${u.id === currentUser ? '✓' : ''}
-    </button>`).join('');
+  if (!me) {
+    box.innerHTML = '<button id="menuLogin">➡️ Entrar</button>';
+    return;
+  }
+  box.innerHTML = `
+    <div class="muted small" style="padding:8px 12px">Logado como <b>${esc(userName())}</b>${isAdmin() ? ' · admin' : ''}</div>
+    <button id="menuChangePass">🔑 Trocar senha</button>
+    ${isAdmin() ? '<button id="menuAdmin">⚙ Administração</button>' : ''}
+    <button id="menuLogout">🚪 Sair</button>`;
 }
 
-async function setUser(id) {
-  id = String(id);
-  $('#profileMenu')?.classList.remove('open');
-  if (!users.some(u => u.id === id) || id === currentUser) return;
-  // Fecha/salva o player antes de trocar, para o tempo nao ir para o outro perfil.
-  state.saveNow?.(true);
+function showLogin(msg = '') {
+  const modal = $('#loginModal');
+  if (modal) modal.classList.add('open');
+  document.body.style.overflow = 'hidden';
+  const rememberEl = $('#rememberMe');
+  if (rememberEl) rememberEl.checked = store.get('rememberMe', true);
+  if (msg) $('#loginError').textContent = msg;
+  setTimeout(() => { const user = $('#loginUser'); if (user) user.focus(); }, 50);
+}
+
+function hideLogin() {
+  const modal = $('#loginModal');
+  if (modal) modal.classList.remove('open');
+  document.body.style.overflow = '';
+  $('#loginError').textContent = '';
+}
+
+async function doLogin(e) {
+  e.preventDefault();
+  const error = $('#loginError');
+  error.textContent = '';
+  const btn = $('#loginForm button[type=submit]');
+  btn.disabled = true;
+  try {
+    await api('/api/auth/csrf', { method: 'POST' });
+    const rememberEl = $('#rememberMe');
+    const remember = rememberEl ? !!rememberEl.checked : true;
+    store.set('rememberMe', remember);
+    const d = await apiPost('/api/login', {
+      username: $('#loginUser').value.trim(),
+      password: $('#loginPass').value,
+      remember: remember
+    });
+    me = Object.assign({}, d.user, { csrf: d.csrf || csrfToken() });
+    $('#loginPass').value = '';
+    hideLogin();
+    renderProfileButton();
+    await loadState();
+    await loadLibrary();
+    render();
+    toast('Bem-vindo, ' + userName() + '!');
+  } catch (err) {
+    error.textContent = err.message || 'Não foi possível entrar.';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doLogout() {
+  const profileMenu = $('#profileMenu');
+  if (profileMenu) profileMenu.classList.remove('open');
+  // Salva ANTES do logout: depois disso o servidor recusa POSTs.
   if (state.player) state.player.pause();
+  try { if (state.saveNow) await state.saveNow(true); } catch (e) { /* segue com o logout */ }
   if ($('#player').classList.contains('open')) closePlayer(true);
-  currentUser = id;
-  sessionStorage.setItem('lyplay:tabUser', id);
-  localStorage.setItem('lyplay:user', id);
+  try { await apiPost('/api/logout'); } catch (e) { /* encerra localmente mesmo assim */ }
+  me = null;
+  appState = { progress: {}, favorites: [] };
+  library = [];
   renderProfileButton();
-  await loadState();
-  render();
-  toast('Agora você é ' + userName());
+  showLogin('Sessão encerrada.');
+}
+
+async function changePassword() {
+  const profileMenu = $('#profileMenu');
+  if (profileMenu) profileMenu.classList.remove('open');
+  const current = prompt('Senha atual:');
+  if (current === null) return;
+  const next = prompt('Nova senha (mínimo de 10 caracteres):');
+  if (next === null) return;
+  try {
+    await apiPost('/api/account/password', { current, new: next });
+    me = null;
+    appState = { progress: {}, favorites: [] };
+    library = [];
+    renderProfileButton();
+    showLogin('Senha alterada. Entre novamente em todos os aparelhos.');
+  } catch (e) { toast('Erro: ' + e.message); }
+}
+
+async function openAdmin() {
+  const profileMenu = $('#profileMenu');
+  if (profileMenu) profileMenu.classList.remove('open');
+  $('#adminModal').classList.add('open');
+  document.body.style.overflow = 'hidden';
+  await loadAdminPanel();
+}
+
+function closeAdmin() {
+  const adminModal = $('#adminModal');
+  if (adminModal) adminModal.classList.remove('open');
+  document.body.style.overflow = '';
+}
+
+async function loadAdminPanel() {
+  try {
+    const [status, users] = await Promise.all([
+      api('/api/admin/status'), api('/api/admin/users')]);
+    $('#adminStatus').textContent =
+      `${status.users} conta(s) · ${status.sessions} sessão(ões) · ${status.links} link(s) · ${status.items} título(s)`;
+    $('#adminUsers').innerHTML = (users.users || []).map(u => `
+      <div class="admin-user">
+        <b>${esc(u.name)}</b><span class="user-role">${u.role === 'admin' ? 'ADMIN' : 'CONVIDADO'}</span>
+        ${u.disabled ? '<span class="user-role">BLOQUEADO</span>' : ''}
+        <button class="btn" data-action="toggle" data-id="${esc(u.id)}">${u.disabled ? 'Desbloquear' : 'Bloquear'}</button>
+        <button class="btn" data-action="password" data-id="${esc(u.id)}">Nova senha</button>
+        <button class="btn" data-action="role" data-id="${esc(u.id)}">${u.role === 'admin' ? 'Tornar convidado' : 'Tornar admin'}</button>
+      </div>`).join('') || '<div class="muted">Nenhuma conta.</div>';
+  } catch (e) {
+    $('#adminUsers').textContent = 'Erro: ' + e.message;
+  }
+}
+
+async function createUser(e) {
+  e.preventDefault();
+  try {
+    await apiPost('/api/admin/users', {
+      id: $('#newUserId').value.trim(),
+      name: $('#newUserName').value.trim(),
+      password: $('#newUserPass').value,
+      role: $('#newUserRole').value
+    });
+    $('#createUserForm').reset();
+    toast('Conta criada.');
+    await loadAdminPanel();
+  } catch (err) { toast('Erro: ' + err.message); }
+}
+
+async function adminAction(e) {
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const action = btn.dataset.action;
+  try {
+    if (action === 'toggle') {
+      const users = (await api('/api/admin/users')).users || [];
+      const target = users.find(u => u.id === id);
+      await apiPost('/api/admin/users/state', { id, disabled: !target.disabled });
+    } else if (action === 'password') {
+      const password = prompt('Nova senha para ' + id + ' (mín. 10 caracteres):');
+      if (password === null) return;
+      await apiPost('/api/admin/users/password', { id, password });
+    } else if (action === 'role') {
+      const users = (await api('/api/admin/users')).users || [];
+      const target = users.find(u => u.id === id);
+      await apiPost('/api/admin/users/role', {
+        id, role: target.role === 'admin' ? 'guest' : 'admin' });
+    }
+    await loadAdminPanel();
+    toast('Usuário atualizado.');
+  } catch (err) { toast('Erro: ' + err.message); }
 }
 
 /* ---------------- meus links ---------------- */
@@ -385,7 +559,13 @@ async function openLinks() {
   $('#linksModal').classList.add('open');
   document.body.style.overflow = 'hidden';
   $('#quickLink').value = '';
-  $('#quickAddHint').textContent = 'Cole um link /detail/ e aperte Enter ou “Adicionar”. Ele entra no links.txt na hora.';
+  $('#quickAddHint').textContent = 'Cole um link /detail/ e aperte Enter ou “Adicionar”. Ele entra no catálogo compartilhado na hora.';
+  $('#linksFullEditor').classList.toggle('hide', !isAdmin());
+  if (!isAdmin()) {
+    $('#linksText').value = '';
+    setTimeout(() => $('#quickLink').focus(), 50);
+    return;
+  }
   $('#linksText').value = 'Carregando…';
   try {
     const data = await api('/api/links');
@@ -423,11 +603,16 @@ async function quickAddLink() {
   btn.disabled = true;
   btn.textContent = 'Adicionando…';
   try {
-    const data = await apiPost('/api/links', { text, append: true });
+    const data = await apiPost('/api/links/append', { links: [text] });
     input.value = '';                         // pronto para o próximo link
-    $('#linksText').value = data.links.join('\n');
-    $('#quickAddHint').textContent = `Adicionado! Agora é ${data.links.length} link(s). Pode colar o próximo.`;
-    store.set('hosts', [...new Set(data.links.map(u => new URL(u).host))]);
+    // Convidados recebem apenas a contagem/hosts: nunca os URLs brutos do links.txt.
+    if (isAdmin() && Array.isArray(data.links)) $('#linksText').value = data.links.join('\n');
+    const hosts = Array.isArray(data.hosts) ? data.hosts
+      : (Array.isArray(data.links) ? [...new Set(data.links.map(u => new URL(u).host))]
+        : store.get('hosts', []));
+    const count = Number.isInteger(data.count) ? data.count : hosts.length;
+    $('#quickAddHint').textContent = `Adicionado! Agora é ${count} link(s). Pode colar o próximo.`;
+    store.set('hosts', hosts);
     await loadLibrary(true);
     toast('Link adicionado. Biblioteca atualizada!');
     input.focus();
@@ -441,7 +626,7 @@ async function quickAddLink() {
 }
 
 function allProgressFor(item) {
-  const ps = Object.values(appState.progress);
+  const ps = Object.keys(appState.progress).map(key => appState.progress[key]);
   return ps.filter(p => p.itemId === item.id || p.parentId === item.id);
 }
 
@@ -449,14 +634,19 @@ function toggleFav(id) {
   const favs = [...appState.favorites];
   const i = favs.indexOf(id);
   if (i >= 0) favs.splice(i, 1); else favs.push(id);
-  saveFavorites(favs);
+  saveFavorites(favs).catch(() => {
+    renderGrid();
+    toast('Não foi possível salvar o favorito.');
+  });
   renderGrid();
 }
 
 async function removeProgress(key) {
-  await removeStateEntry(key);
-  render();
-  toast('Progresso removido');
+  try {
+    await removeStateEntry(key);
+    render();
+    toast('Progresso removido');
+  } catch (e) { toast('Erro: ' + e.message); }
 }
 
 function updateNav() {
@@ -476,31 +666,33 @@ async function openDetail(id) {
   if (!item) return;
   detailItem = item;
   currentDetailId = item.id;
-  const seasons = item.seasons?.length ? item.seasons.filter(s => s.episodes > 0) : [];
+  const seasons = (item.seasons && item.seasons.length) ? item.seasons.filter(s => s.episodes > 0) : [];
   const usable = seasons.length ? seasons : [{ param: item.param, name: 'Temporada 1', episodes: item.totalEpisodes || 1, active: true }];
   const favs = appState.favorites;
   const resume = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
+  const resumeEp = (resume && resume.ep) || 1;
+  const resumeParam = (resume && resume.seasonParam) || usable[0].param;
   $('#detailBody').innerHTML = `
-    <div class="detail-hero" style="--bg:url('${esc(imgUrl(item.backdrop || item.cover || ''))}')">
+    <div class="detail-hero" style="--bg:url('${esc(imgUrl(item.backdrop || item.cover || '', item.host))}')">
       <div class="detail-poster">${posterHtml(item)}</div>
       <div class="detail-text">
-        <span class="pill">${item.category === 'movie' ? 'FILME' : (item.anime ? 'ANIME' : 'SÉRIE')} ${item.langs?.length ? ' · ' + esc(item.langs.join(' · ')) : ''}</span>
+        <span class="pill">${item.category === 'movie' ? 'FILME' : (item.anime ? 'ANIME' : 'SÉRIE')} ${(item.langs && item.langs.length) ? ' · ' + esc(item.langs.join(' · ')) : ''}</span>
         <h1>${esc(titleOf(item))}</h1>
         ${item.description ? `<p class="desc">${esc(item.description)}</p>` : ''}
         <div class="detail-actions">
-          <button class="btn primary" onclick="play('${esc(item.id)}', ${resume?.ep || 1}, '${esc(resume?.seasonParam || usable[0].param)}')">▶ ${resume ? 'Continuar Ep ' + resume.ep : (item.category === 'movie' ? 'Assistir filme' : 'Assistir Ep 1')}</button>
-          <button class="btn" onclick="toggleFav('${esc(item.id)}');if(currentDetailId)openDetail(currentDetailId);else renderGrid()">${favs.includes(item.id) ? '♥ Nos favoritos' : '♡ Favoritar'}</button>
+          <button class="btn primary" onclick="play('${js(item.id)}', ${resumeEp}, '${js(resumeParam)}')">▶ ${resume ? 'Continuar Ep ' + resume.ep : (item.category === 'movie' ? 'Assistir filme' : 'Assistir Ep 1')}</button>
+          <button class="btn" onclick="toggleFav('${js(item.id)}');if(currentDetailId)openDetail(currentDetailId);else renderGrid()">${favs.includes(item.id) ? '♥ Nos favoritos' : '♡ Favoritar'}</button>
         </div>
         <div class="server-note">Servidor: ${esc(item.host)}</div>
       </div>
     </div>
     <div class="season-tabs">
-      ${item.category === 'movie' ? '' : usable.map(s => `<button class="st ${s.param === (resume?.seasonParam || usable[0].param) ? 'active' : ''}" onclick="loadEpisodes('${esc(item.id)}','${esc(s.param)}',this)">${esc(s.name)}</button>`).join('')}
+      ${item.category === 'movie' ? '' : usable.map(s => `<button class="st ${s.param === resumeParam ? 'active' : ''}" onclick="loadEpisodes('${js(item.id)}','${js(s.param)}',this)">${esc(s.name)}</button>`).join('')}
     </div>
     <div class="episodes" id="episodeList"><div class="muted">Carregando episódios…</div></div>`;
   $('#detail').classList.add('open');
   document.body.style.overflow = 'hidden';
-  const initial = resume?.seasonParam || usable[0].param;
+  const initial = resumeParam;
   ui.seasonParam = initial;
   loadEpisodes(item.id, initial, null);
 }
@@ -522,13 +714,13 @@ async function loadEpisodes(id, sp, btn) {
   try {
     const data = await api(`/api/episodes?host=${encodeURIComponent(item.host)}&param=${encodeURIComponent(sp)}`);
     const season = (item.seasons || []).find(x => x.param === sp);
-    const count = season?.episodes || item.totalEpisodes || 1;
+    const count = (season && season.episodes) || item.totalEpisodes || 1;
     const shown = data.episodes.length ? data.episodes
       : Array.from({ length: Math.min(count, 500) }, (_, i) => ({ number: i + 1, title: item.category === 'movie' ? 'Filme completo' : 'Episódio ' + (i + 1) }));
     list.innerHTML = shown.map(e => {
       const p = pctForKey(progressKey(item.id, sp, e.number));
       const done = p && p.time > 5 && p.duration ? Math.min(100, Math.round(p.time / p.duration * 100)) : 0;
-      return `<button class="ep ${p && done >= 95 ? 'watched' : ''}" onclick="play('${esc(item.id)}',${e.number},'${esc(sp)}')">
+      return `<button class="ep ${p && done >= 95 ? 'watched' : ''}" onclick="play('${js(item.id)}',${e.number},'${js(sp)}')">
         <span class="epnum">${e.number}</span>
         <span class="eptitle">${esc(e.title || 'Episódio ' + e.number)}</span>
         ${done ? `<span class="epbar"><i style="width:${done}%"></i></span><span class="eppct">${done}%</span>` : ''}
@@ -542,25 +734,67 @@ async function loadEpisodes(id, sp, btn) {
 
 /* ---------------- player ---------------- */
 
+/* TVs e navegadores antigos nao tocam HLS (.m3u8) direto no <video>.
+   hls.js faz a decodificacao via MSE quando o aparelho suporta. */
+function destroyHls() {
+  if (state.hls) {
+    try { state.hls.destroy(); } catch (e) { /* instancia ja encerrada */ }
+    state.hls = null;
+  }
+}
+
+function attachStream(v, url) {
+  destroyHls();
+  try {
+    // Limpa a fonte anterior (troca de qualidade) antes de reanexar.
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+  } catch (e) { /* video ainda sem fonte */ }
+  try {
+    if (window.Hls && window.Hls.isSupported && window.Hls.isSupported()) {
+      const hls = new window.Hls({ enableWorker: false, lowLatencyMode: false });
+      hls.on(window.Hls.Events.ERROR, function (event, data) {
+        if (!data || !data.fatal) return;
+        // hls.js falhou: tenta o HLS nativo da TV antes de desistir.
+        destroyHls();
+        try { v.src = url; } catch (e) { /* sem suporte algum */ }
+      });
+      hls.loadSource(url);
+      hls.attachMedia(v);
+      state.hls = hls;
+      return;
+    }
+  } catch (e) {
+    state.hls = null;
+  }
+  // Ultimo recurso: HLS nativo (Safari, algumas TVs) ou MP4 direto.
+  v.src = url;
+}
+
 async function play(id, ep, sp) {
   await loadState();   // sincroniza antes de decidir de onde retomar
   const item = library.find(i => i.id === id || i.parentId === id);
   if (!item) return;
+  if (castState.active) castDisconnect(false);
   if (state.player && $('#player').classList.contains('open')) {
-    state.player.pause(); state.player.src = ''; state.player.load();
+    state.player.pause();
+    destroyHls();
+    state.player.src = ''; state.player.load();
   }
   closeDetail();
   $('#player').classList.add('open');
   document.body.style.overflow = 'hidden';
   $('#videoWrap').innerHTML = `<div class="loader">Carregando episódio ${ep}…</div>`;
   $('#playerTitle').textContent = titleOf(item) + (item.category === 'movie' ? '' : ` • Ep ${ep}`);
-  $('#playerSub').textContent = (seasonOf(item, sp)?.name || '') + ' · ' + item.host;
+  const seasonInfo = seasonOf(item, sp);
+  $('#playerSub').textContent = ((seasonInfo && seasonInfo.name) || '') + ' · ' + item.host;
   state.item = item; state.ep = ep; state.seasonParam = sp;
 
   try {
     const isMovie = item.category === 'movie' ? '&movie=1' : '';
     const data = await api(`/api/play?host=${encodeURIComponent(item.host)}&param=${encodeURIComponent(sp)}&ep=${ep}${isMovie}`);
-    if (!data.sources?.length) throw new Error('Nenhuma fonte de vídeo encontrada');
+    if (!data.sources || !data.sources.length) throw new Error('Nenhuma fonte de vídeo encontrada');
     state.sources = data.sources;
     state.subtitles = data.subtitles || [];
     // legenda portuguesa primeiro
@@ -569,7 +803,8 @@ async function play(id, ep, sp) {
       state.subtitle = state.subtitles.find(s => s.lang === 'pt').label;
     }
     const epsData = await api(`/api/episodes?host=${encodeURIComponent(item.host)}&param=${encodeURIComponent(sp)}`).catch(() => ({ episodes: [] }));
-    let count = (item.seasons || []).find(s => s.param === sp)?.episodes || item.totalEpisodes || 1;
+    const seasonData = (item.seasons || []).find(s => s.param === sp);
+    let count = (seasonData && seasonData.episodes) || item.totalEpisodes || 1;
     if (isMovie) count = 1;
     state.episodes = epsData.episodes.length ? epsData.episodes
       : Array.from({ length: count }, (_, i) => ({ number: i + 1, title: isMovie ? 'Filme completo' : 'Episódio ' + (i + 1) }));
@@ -582,7 +817,7 @@ async function play(id, ep, sp) {
       <button class="video-next" id="videoNext" title="Pular créditos (N)" onclick="nextEpisode()">⏭ Próximo <small></small></button>`;
     const v = $('#video');
     state.player = v;
-    v.src = '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === state.quality).url) + '&host=' + encodeURIComponent(item.host);
+    attachStream(v, '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === state.quality).url) + '&host=' + encodeURIComponent(item.host));
     setupSubtitles(v);
     setupProgress(v);
     setupFloatingNext(v);
@@ -594,23 +829,34 @@ async function play(id, ep, sp) {
     v.addEventListener('ended', () => {
       if (store.get('autoNext', true)) nextEpisode();
     });
+    // O hls.js so tem midia depois do manifesto: tenta de novo quando carregar.
+    v.addEventListener('loadedmetadata', () => {
+      if (v.paused) v.play().catch(() => {});
+    }, { once: true });
+    v.addEventListener('error', () => {
+      const code = v.error && v.error.code;
+      if (code) toast('Este aparelho não conseguiu abrir o vídeo (erro ' + code + ').');
+    });
     syncPlayerLayout();
     await v.play().catch(() => {});
   } catch (e) {
-    $('#videoWrap').innerHTML = `<div class="empty">Não foi possível carregar: ${esc(e.message)}<br><button class="btn" onclick="play('${esc(item.id)}',${ep},'${esc(sp)}')">Tentar novamente</button></div>`;
+    $('#videoWrap').innerHTML = `<div class="empty">Não foi possível carregar: ${esc(e.message)}<br><button class="btn" onclick="play('${js(item.id)}',${ep},'${js(sp)}')">Tentar novamente</button></div>`;
   }
 }
 
 /* Navegação manual: pula os créditos finais sem esperar o vídeo acabar. */
 function syncPlayerLayout() {
-  const h = $('#player')?.querySelector('.player-head')?.offsetHeight || 57;
+  const player = $('#player');
+  const head = player ? player.querySelector('.player-head') : null;
+  const h = (head && head.offsetHeight) || 57;
   document.documentElement.style.setProperty('--player-head-h', h + 'px');
 }
 
 function saveWatched() {
+  if (castState.active) return Promise.resolve();
   const v = state.player;
-  if (!state.item || !v || !isFinite(v.duration) || v.duration < 1) return;
-  saveProgressEntry(progressKey(state.item.id, state.seasonParam, state.ep), {
+  if (!state.item || !v || !isFinite(v.duration) || v.duration < 1) return Promise.resolve();
+  return saveProgressEntry(progressKey(state.item.id, state.seasonParam, state.ep), {
     itemId: state.item.id, parentId: state.item.parentId || null,
     seasonParam: state.seasonParam, ep: state.ep,
     time: v.duration, duration: v.duration, updated: Date.now(),
@@ -618,8 +864,10 @@ function saveWatched() {
   });
 }
 
-function goEpisode(delta) {
+async function goEpisode(delta) {
   if (!state.item || !$('#player').classList.contains('open')) return;
+  const wasCasting = castState.active;
+  if (wasCasting) castDisconnect(false);
   const ep = Number(state.ep) + delta;
   let targetEp = ep, targetSp = state.seasonParam;
   if (!(state.episodes || []).some(e => Number(e.number) === ep)) {
@@ -631,13 +879,18 @@ function goEpisode(delta) {
     targetSp = other.param;
     targetEp = delta > 0 ? 1 : (Number(other.episodes) || 1);
   }
-  if (delta > 0) saveWatched(); else state.saveNow?.(true);
+  if (!wasCasting) {
+    try {
+      if (delta > 0) await saveWatched();
+      else if (state.saveNow) await state.saveNow(true);
+    } catch (e) { /* continua: o pior e perder o ultimo segundo de progresso */ }
+  }
   toast(delta > 0 ? 'Próximo episódio…' : 'Episódio anterior');
-  play(state.item.id, targetEp, targetSp);
+  await play(state.item.id, targetEp, targetSp);
 }
 
-function nextEpisode() { goEpisode(1); }
-function prevEpisode() { goEpisode(-1); }
+function nextEpisode() { return goEpisode(1); }
+function prevEpisode() { return goEpisode(-1); }
 
 /* Botao dentro da area do video: aparece so nos ultimos 60 segundos. */
 function setupFloatingNext(v) {
@@ -645,7 +898,7 @@ function setupFloatingNext(v) {
   if (!btn) return;
   const update = () => {
     const left = v.duration - v.currentTime;
-    const isMovie = state.item?.category === 'movie';
+    const isMovie = !!(state.item && state.item.category === 'movie');
     const show = !isMovie && isFinite(left) && left > 0 && left <= 120;
     btn.classList.toggle('show', show);
     if (show) btn.querySelector('small').textContent = Math.ceil(left) + 's';
@@ -659,11 +912,23 @@ function setupFloatingNext(v) {
 
 /* Fullscreen no wrapper (nao no <video>) para o botao flutuante continuar visivel. */
 function toggleFullscreen() {
-  if (document.fullscreenElement) { document.exitFullscreen?.(); return; }
-  $('#videoWrap').requestFullscreen?.().catch(() => state.player?.requestFullscreen?.());
+  if (document.fullscreenElement) {
+    if (document.exitFullscreen) document.exitFullscreen();
+    return;
+  }
+  const wrap = $('#videoWrap');
+  if (wrap && wrap.requestFullscreen) {
+    wrap.requestFullscreen().catch(function () {
+      if (state.player && state.player.requestFullscreen) state.player.requestFullscreen();
+    });
+  } else if (state.player && state.player.requestFullscreen) {
+    state.player.requestFullscreen();
+  }
 }
 
 function setupSubtitles(v) {
+  // Troca de qualidade recria as tracks: remove as antigas antes de readicionar.
+  v.querySelectorAll('track').forEach(t => t.remove());
   state.subtitles.forEach(s => {
     const track = document.createElement('track');
     track.kind = 'subtitles';
@@ -672,14 +937,23 @@ function setupSubtitles(v) {
     track.src = '/media?url=' + encodeURIComponent(s.url) + '&host=' + encodeURIComponent(state.item.host);
     v.appendChild(track);
   });
-  v.addEventListener('loadedmetadata', () => {
-    [...v.textTracks].forEach(t => t.mode = 'disabled');
-    const pref = store.get('subtitle', '');
-    if (pref) {
-      const t = [...v.textTracks].find(t => t.label === pref || t.language === pref);
-      if (t) { t.mode = 'showing'; state.subtitle = pref; }
-    }
-  });
+  if (state.subtitleHandler) v.removeEventListener('loadedmetadata', state.subtitleHandler);
+  state.subtitleHandler = () => applySubtitlePreference(v);
+  v.addEventListener('loadedmetadata', state.subtitleHandler);
+  applySubtitlePreference(v);
+}
+
+function applySubtitlePreference(v) {
+  const pref = store.get('subtitle', null);
+  // Sem escolha explicita, PT ja comeca ligado quando existe legenda PT.
+  const ptTrack = state.subtitles.find(s => s.lang === 'pt');
+  const wanted = pref === null ? ((ptTrack && ptTrack.label) || '') : pref;
+  Array.prototype.forEach.call(v.textTracks, t => { t.mode = 'disabled'; });
+  if (wanted) {
+    const tracks = Array.prototype.slice.call(v.textTracks);
+    const t = tracks.find(t => t.label === wanted || t.language === wanted);
+    if (t) { t.mode = 'showing'; state.subtitle = wanted; }
+  }
 }
 
 function setupProgress(v) {
@@ -692,18 +966,20 @@ function setupProgress(v) {
     title: titleOf(state.item)
   });
   const save = (force = false) => {
-    if (!v || !isFinite(v.duration) || v.duration < 1) return;
+    if (castState.active) return Promise.resolve();
+    if (!v || !isFinite(v.duration) || v.duration < 1) return Promise.resolve();
     const now = Date.now();
     if (!force && now - state.lastSaved < 4000) return;
     state.lastSaved = now;
-    saveProgressEntry(key, entry());
+    return saveProgressEntry(key, entry());
   };
   state.saveNow = save;
-  v.addEventListener('timeupdate', () => save());
-  v.addEventListener('pause', () => save(true));
-  v.addEventListener('seeked', () => save(true));
+  v.addEventListener('timeupdate', () => save().catch(() => {}));
+  v.addEventListener('pause', () => save(true).catch(() => {}));
+  v.addEventListener('seeked', () => save(true).catch(() => {}));
   // sendBeacon funciona mesmo quando a aba fecha (fetch normal pode ser cancelado)
   const bye = () => {
+    if (castState.active) return;
     if (v && isFinite(v.duration) && v.duration >= 1) {
       beaconState({ progress: { [key]: entry() } });
     }
@@ -714,20 +990,439 @@ function setupProgress(v) {
   document.removeEventListener('visibilitychange', state.visHandler);
   state.visHandler = () => { if (document.hidden) bye(); };
   document.addEventListener('visibilitychange', state.visHandler);
-  $('#player').addEventListener('click', e => { if (e.target.id === 'player') closePlayer(true); });
+  const playerClick = e => { if (e.target.id === 'player') closePlayer(false); };
+  if (state.playerClickHandler) {
+    $('#player').removeEventListener('click', state.playerClickHandler);
+  }
+  state.playerClickHandler = playerClick;
+  $('#player').addEventListener('click', playerClick);
 }
 
 function closePlayer(saveOnly = false) {
-  state.saveNow?.(true);
-  if (!saveOnly && state.player) {
+  const wasCasting = castState.active;
+  if (wasCasting) castDisconnect(false);
+  if (!saveOnly && !wasCasting && state.saveNow) state.saveNow(true).catch(() => {});
+  if (state.player) {
     state.player.pause();
+    destroyHls();
     state.player.src = '';
     state.player.load();
   }
+  // Remove os listeners para nao acumular um por episodio assistido.
+  window.removeEventListener('beforeunload', state.unloadHandler);
+  document.removeEventListener('visibilitychange', state.visHandler);
+  if (state.playerClickHandler) {
+    $('#player').removeEventListener('click', state.playerClickHandler);
+  }
+  if (state.player && state.subtitleHandler) {
+    state.player.removeEventListener('loadedmetadata', state.subtitleHandler);
+  }
+  state.unloadHandler = null;
+  state.visHandler = null;
+  state.playerClickHandler = null;
+  state.subtitleHandler = null;
+  state.saveNow = null;
+  state.player = null;
   $('#player').classList.remove('open');
   document.body.style.overflow = '';
   renderContinue();
   renderGrid();
+}
+
+/* ---------------- Google Cast (Chromecast) ---------------- */
+
+const castState = {
+  ready: false, initialized: false, session: null, media: null, active: false,
+  device: '', pending: false, localWasPlaying: false, lastSave: 0, dragging: false,
+  localGuard: null
+};
+
+function castSupported() {
+  return !!(window.chrome && window.chrome.cast && window.chrome.cast.initialize);
+}
+
+function initCastSdk() {
+  if (castState.initialized || !castSupported()) return;
+  castState.initialized = true;
+  try {
+    const request = new window.chrome.cast.SessionRequest('CC1AD845');
+    const config = new window.chrome.cast.ApiConfig(
+      request, castOnSession, castOnReceiver,
+      window.chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED);
+    window.chrome.cast.initialize(config, function () {
+      castState.ready = true;
+      castUpdateButton();
+      if (castState.session) castSetStatus('Conectado a ' + castState.device + '.');
+    }, function () {
+      castState.ready = false;
+      castState.initialized = false;
+      castUpdateButton();
+    });
+  } catch (e) {
+    castState.ready = false;
+    castState.initialized = false;
+  }
+}
+
+function castOnReceiver(available) {
+  castState.ready = !!available;
+  castUpdateButton();
+  if (!available) castSetStatus('Nenhum Chromecast encontrado nesta rede.');
+}
+
+function castSetStatus(msg) {
+  const el = $('#castStatus');
+  if (el) el.textContent = msg;
+}
+
+function castUpdateButton() {
+  const b = $('#castBtn');
+  if (!b) return;
+  b.hidden = !castState.ready;
+  b.classList.toggle('on', castState.active);
+  b.textContent = castState.active ? '📺 No ar' : '📺 Cast';
+  const connectBtn = $('#castConnect');
+  if (connectBtn) {
+    connectBtn.textContent = castState.session
+      ? 'Transmitir o vídeo atual' : 'Conectar a um Chromecast';
+  }
+}
+
+function openCastPanel() {
+  const modal = $('#castModal');
+  if (!modal) return;
+  modal.classList.add('open');
+  document.body.style.overflow = 'hidden';
+  castUpdateUI();
+  if (!castState.ready) {
+    castSetStatus('Google Cast indisponível neste navegador. Abra o LYPlay no Chrome/Edge (HTTPS) e tente novamente.');
+  } else if (!castState.session) {
+    castSetStatus('Conecte-se a um Chromecast para transmitir o vídeo atual.');
+  }
+}
+
+function closeCastPanel() {
+  const modal = $('#castModal');
+  if (modal) modal.classList.remove('open');
+  if (!$('#player').classList.contains('open')) document.body.style.overflow = '';
+}
+
+function castConnect() {
+  if (!castState.ready) {
+    castSetStatus('Google Cast indisponível. Use Chrome/Edge com o LYPlay em HTTPS.');
+    initCastSdk();
+    return;
+  }
+  if (castState.session) {
+    castLoadCurrent();
+    return;
+  }
+  if (castState.pending) return;
+  castState.pending = true;
+  castSetStatus('Abrindo a lista de aparelhos…');
+  castUpdateUI();
+  window.chrome.cast.requestSession(castOnSession, function (err) {
+    castState.pending = false;
+    const detail = err && err.description ? err.description : 'tente novamente';
+    castSetStatus('Não foi possível conectar: ' + detail);
+    castUpdateUI();
+  });
+}
+
+function castOnSession(session) {
+  castState.pending = false;
+  castState.session = session;
+  castState.device = (session.receiver && session.receiver.friendlyName) || 'Chromecast';
+  session.addUpdateListener(castOnSessionStatus);
+  if (typeof session.addMediaListener === 'function') {
+    session.addMediaListener(castAttachMedia);
+  }
+  if (session.media && session.media.length) {
+    castAttachMedia(session.media[0]);
+  } else if (state.item && $('#player').classList.contains('open')) {
+    castLoadCurrent();
+  } else {
+    castSetStatus('Conectado a ' + castState.device + '. Abra um vídeo para transmitir.');
+  }
+  castUpdateUI();
+}
+
+function castOnSessionStatus(isAlive) {
+  if (!castState.session) return;
+  const status = castState.session.status;
+  if (!isAlive || status === 'stopped' || status === 'disconnected') {
+    castCleanup(false);
+    castSetStatus('A transmissão foi encerrada.');
+    toast('Transmissão encerrada');
+  }
+}
+
+function castCleanup(stopSession) {
+  const session = castState.session;
+  const media = castState.media;
+  if (media && typeof media.removeUpdateListener === 'function') {
+    try { media.removeUpdateListener(castOnMediaStatus); } catch (e) { /* ja removido */ }
+  }
+  if (session && typeof session.removeMediaListener === 'function') {
+    try { session.removeMediaListener(castAttachMedia); } catch (e) { /* ja removido */ }
+  }
+  if (session && typeof session.removeUpdateListener === 'function') {
+    try { session.removeUpdateListener(castOnSessionStatus); } catch (e) { /* ja removido */ }
+  }
+  castState.session = null;
+  castState.media = null;
+  castState.active = false;
+  castState.device = '';
+  castState.pending = false;
+  castState.dragging = false;
+  const now = $('#castNow');
+  if (now) now.hidden = true;
+  const stopBtn = $('#castStop');
+  if (stopBtn) stopBtn.hidden = true;
+  const connectBtn = $('#castConnect');
+  if (connectBtn) connectBtn.hidden = false;
+  castUpdateButton();
+  if (stopSession && session) {
+    try { session.stop(function () {}, function () {}); } catch (e) { /* ja parou */ }
+  }
+}
+
+function castDisconnect(resumeLocal) {
+  const at = castCurrentTime(castState.media);
+  if (castState.media) castSaveProgress(castState.media, true);
+  castCleanup(true);
+  castSetStatus('Transmissão encerrada.');
+  closeCastPanel();
+  if (resumeLocal && state.player && at > 0) {
+    try { state.player.currentTime = at; } catch (e) { /* sem seek local */ }
+    state.player.play().catch(function () {});
+  }
+  toast('Transmissão encerrada');
+}
+
+async function castLoadCurrent() {
+  if (!castState.session) {
+    castSetStatus('Conecte-se a um Chromecast primeiro.');
+    return;
+  }
+  if (!state.item || !$('#player').classList.contains('open')) {
+    castSetStatus('Abra um vídeo para transmitir.');
+    return;
+  }
+  const v = state.player;
+  const at = castState.active ? castCurrentTime(castState.media)
+    : (v && isFinite(v.currentTime) ? v.currentTime : 0);
+  castSetStatus('Preparando o vídeo…');
+  castUpdateUI();
+  try {
+    const data = await apiPost('/api/cast/prepare', {
+      host: state.item.host,
+      param: state.seasonParam || state.item.param || '',
+      ep: state.ep,
+      movie: state.item.category === 'movie',
+      quality: state.quality || ''
+    });
+    if (!castState.session) throw new Error('a conexão com o Chromecast foi encerrada');
+    const url = window.location.origin + data.url;
+    const info = new window.chrome.cast.media.MediaInfo(
+      url, data.contentType || 'application/x-mpegURL');
+    info.streamType = window.chrome.cast.media.StreamType.BUFFERED;
+    try {
+      info.metadata = new window.chrome.cast.media.GenericMediaMetadata();
+      info.metadata.title = titleOf(state.item)
+        + (state.item.category === 'movie' ? '' : ' • Ep ' + state.ep);
+    } catch (e) { /* metadados sao opcionais */ }
+    const request = new window.chrome.cast.media.LoadRequest(info);
+    request.autoplay = true;
+    if (at > 1) request.currentTime = at;
+    castState.pending = true;
+    castState.session.loadMedia(request, function (media) {
+      castState.pending = false;
+      castAttachMedia(media);
+    }, function (err) {
+      castState.pending = false;
+      const detail = err && err.description ? err.description : 'formato talvez não compatível';
+      castSetStatus('Falha ao transmitir: ' + detail);
+      castUpdateUI();
+      toast('O Chromecast recusou o vídeo');
+    });
+  } catch (e) {
+    castSetStatus('Falha ao preparar o vídeo: ' + e.message);
+  }
+  castUpdateUI();
+}
+
+function castAttachMedia(media) {
+  if (!media || !castState.session) return;
+  if (media === castState.media) {
+    castOnMediaStatus(media);
+    return;
+  }
+  if (castState.media && typeof castState.media.removeUpdateListener === 'function') {
+    try { castState.media.removeUpdateListener(castOnMediaStatus); } catch (e) { /* ja removido */ }
+  }
+  castState.media = media;
+  castState.active = true;
+  castState.lastSave = Date.now();
+  if (typeof media.addUpdateListener === 'function') media.addUpdateListener(castOnMediaStatus);
+  if (state.player) {
+    castState.localWasPlaying = !state.player.paused;
+    try { state.player.pause(); } catch (e) { /* sem player local */ }
+    if (!castState.localGuard) {
+      castState.localGuard = function () {
+        if (castState.active && state.player && !state.player.paused) {
+          state.player.pause();
+          toast('O vídeo está sendo transmitido no Chromecast');
+        }
+      };
+    }
+    if (!state.player.dataset.castGuarded) {
+      state.player.addEventListener('play', castState.localGuard);
+      state.player.dataset.castGuarded = '1';
+    }
+  }
+  const connectBtn = $('#castConnect');
+  if (connectBtn) connectBtn.hidden = true;
+  const stopBtn = $('#castStop');
+  if (stopBtn) stopBtn.hidden = false;
+  const now = $('#castNow');
+  if (now) now.hidden = false;
+  const titleEl = $('#castTitle');
+  if (titleEl) titleEl.textContent = state.item ? titleOf(state.item) : '';
+  const devEl = $('#castDevice');
+  if (devEl) devEl.textContent = castState.device ? 'Transmitindo para ' + castState.device : 'Transmitindo';
+  castSetStatus('Use os controles abaixo ou o controle da própria TV.');
+  castOnMediaStatus(media);
+}
+
+function castOnMediaStatus(media) {
+  if (!media || media !== castState.media) return;
+  castUpdateUI(media);
+  castSaveProgress(media, false);
+}
+
+function castDuration(media) {
+  try {
+    if (media.media && media.media.duration) return Number(media.media.duration);
+  } catch (e) { /* midia ainda carregando */ }
+  return 0;
+}
+
+function castCurrentTime(media) {
+  try { return Number(media.getEstimatedTime()) || 0; } catch (e) { return 0; }
+}
+
+function castSaveProgress(media, force) {
+  if (!state.item || !media) return;
+  const duration = castDuration(media);
+  if (!isFinite(duration) || duration < 1) return;
+  const now = Date.now();
+  if (!force && now - castState.lastSave < 4000) return;
+  castState.lastSave = now;
+  const time = Math.min(castCurrentTime(media), duration);
+  // Metadados prontos mas sem posicao real ainda: nao zera o progresso salvo.
+  if (time < 1) return;
+  saveProgressEntry(progressKey(state.item.id, state.seasonParam, state.ep), {
+    itemId: state.item.id, parentId: state.item.parentId || null,
+    seasonParam: state.seasonParam, ep: state.ep,
+    time: time, duration: duration, updated: now,
+    title: titleOf(state.item)
+  }).catch(function () {});
+}
+
+function castUpdateUI(media) {
+  media = media || castState.media;
+  const now = $('#castNow');
+  if (now) now.hidden = !media;
+  const playBtn = $('#castPlay');
+  if (playBtn) {
+    const playing = !!(media && media.playerState === 'PLAYING');
+    playBtn.textContent = playing ? '⏸ Pausar' : '▶ Reproduzir';
+  }
+  const total = media ? castDuration(media) : 0;
+  const current = media ? castCurrentTime(media) : 0;
+  const totalEl = $('#castTotal');
+  if (totalEl) totalEl.textContent = fmtTime(total);
+  const elapsedEl = $('#castElapsed');
+  if (elapsedEl) elapsedEl.textContent = fmtTime(current);
+  const seek = $('#castSeek');
+  if (seek && !castState.dragging) {
+    seek.value = total > 0 ? String(Math.round(current / total * 1000)) : '0';
+  }
+  castUpdateButton();
+}
+
+function castToggle() {
+  if (!castState.media) {
+    castConnect();
+    return;
+  }
+  const playing = castState.media.playerState === 'PLAYING';
+  const done = function (err) {
+    if (err) toast('O aparelho não aceitou o comando');
+  };
+  try {
+    if (playing) castState.media.pause(null, done);
+    else castState.media.play(null, done);
+  } catch (e) { /* sessao encerrada */ }
+}
+
+function castSeekTo(seconds) {
+  if (!castState.media) return;
+  try {
+    castState.media.seek(seconds, function (err) {
+      if (err) toast('Não foi possível mover no aparelho');
+    });
+  } catch (e) { /* sessao encerrada */ }
+}
+
+function castSeekBy(delta) {
+  if (!castState.media) return;
+  const total = castDuration(castState.media);
+  let target = castCurrentTime(castState.media) + delta;
+  if (target < 0) target = 0;
+  if (total > 0 && target > total - 1) target = Math.max(0, total - 1);
+  castSeekTo(target);
+  castUpdateUI();
+}
+
+function castBindUi() {
+  const btn = $('#castBtn');
+  if (btn) btn.onclick = openCastPanel;
+  const close = $('#closeCast');
+  if (close) close.onclick = closeCastPanel;
+  const connect = $('#castConnect');
+  if (connect) connect.onclick = castConnect;
+  const stop = $('#castStop');
+  if (stop) stop.onclick = function () { castDisconnect(true); };
+  const play = $('#castPlay');
+  if (play) play.onclick = castToggle;
+  const back = $('#castBack');
+  if (back) back.onclick = function () { castSeekBy(-10); };
+  const fwd = $('#castFwd');
+  if (fwd) fwd.onclick = function () { castSeekBy(10); };
+  const seek = $('#castSeek');
+  if (seek) {
+    seek.addEventListener('input', function () {
+      castState.dragging = true;
+      const total = castDuration(castState.media);
+      const elapsed = total > 0 ? Number(seek.value) / 1000 * total : 0;
+      const el = $('#castElapsed');
+      if (el) el.textContent = fmtTime(elapsed);
+    });
+    seek.addEventListener('change', function () {
+      const total = castDuration(castState.media);
+      const elapsed = total > 0 ? Number(seek.value) / 1000 * total : 0;
+      castState.dragging = false;
+      castSeekTo(elapsed);
+    });
+  }
+  document.addEventListener('lyplay-cast-ready', function (event) {
+    if (event.detail) initCastSdk();
+    else castUpdateButton();
+  });
+  if (window.__lyplayCastAvailable) initCastSdk();
+  castUpdateButton();
 }
 
 function loadSelects() {
@@ -740,19 +1435,26 @@ function loadSelects() {
 function setQuality(val) {
   const v = state.player;
   if (!v) return;
-  const at = v.currentTime || 0;
-  const playing = !v.paused;
   state.quality = val;
   store.set('quality', val);
-  v.src = '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === val).url) + '&host=' + encodeURIComponent(state.item.host);
+  if (castState.active) {
+    toast('Qualidade: ' + val);
+    castLoadCurrent();
+    return;
+  }
+  const at = v.currentTime || 0;
+  const playing = !v.paused;
+  attachStream(v, '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === val).url) + '&host=' + encodeURIComponent(state.item.host));
+  setupSubtitles(v);  // <track> some ao trocar a fonte: readiciona e reaplica PT.
   v.addEventListener('loadedmetadata', () => { v.currentTime = at; if (playing) v.play(); }, { once: true });
   toast('Qualidade: ' + val);
 }
 
 function setSubtitle(val) {
   state.subtitle = val;
-  if (val) store.set('subtitle', val); else localStorage.removeItem('lyplay:subtitle');
-  if (state.player) [...state.player.textTracks].forEach(t => t.mode = (t.label === val && val) ? 'showing' : 'disabled');
+  // '' e uma escolha explicita ("Desligadas"), nao volta a ligar PT sozinho.
+  store.set('subtitle', val);
+  if (state.player) applySubtitlePreference(state.player);
 }
 
 function renderPlayerList() {
@@ -765,7 +1467,7 @@ function renderPlayerList() {
       </select>
       <label class="autonext"><input type="checkbox" id="autoNext" onchange="store.set('autoNext',this.checked)" checked> autopróximo</label>
     </div>
-    <div class="episodes side">${state.episodes.map(e => `<button class="ep ${e.number === state.ep ? 'active' : ''} ${pctForKey(progressKey(state.item.id, state.seasonParam, e.number)) ? 'watched' : ''}" onclick="play('${esc(state.item.id)}',${e.number},'${esc(state.seasonParam)}')">
+    <div class="episodes side">${state.episodes.map(e => `<button class="ep ${e.number === state.ep ? 'active' : ''} ${pctForKey(progressKey(state.item.id, state.seasonParam, e.number)) ? 'watched' : ''}" onclick="play('${js(state.item.id)}',${e.number},'${js(state.seasonParam)}')">
         <span class="epnum">${e.number}</span><span class="eptitle">${esc(e.title || 'Episódio ' + e.number)}</span><span class="epplay">▶</span>
       </button>`).join('')}</div>`;
   const cb = $('#autoNext');
@@ -776,151 +1478,12 @@ async function switchSeason(sp) {
   const item = state.item;
   const d = await api(`/api/episodes?host=${encodeURIComponent(item.host)}&param=${encodeURIComponent(sp)}`);
   state.seasonParam = sp;
-  const count = (state.item.seasons || []).find(s => s.param === sp)?.episodes || 1;
+  const season = (state.item.seasons || []).find(s => s.param === sp);
+  const count = (season && season.episodes) || 1;
   state.episodes = d.episodes.length ? d.episodes
     : Array.from({ length: Math.min(count, 500) }, (_, i) => ({ number: i + 1, title: 'Episódio ' + (i + 1) }));
   renderPlayerList();
 }
-
-/* ---------------- transmitir para TV ---------------- */
-
-let castList = [];
-let castNetwork = null;
-let castingDevice = null;
-
-async function openCast() {
-  $('#castModal').classList.add('open');
-  await loadNetwork();
-  await loadCastDevices(false);
-}
-
-function closeCast() {
-  $('#castModal').classList.remove('open');
-}
-
-async function loadNetwork() {
-  try {
-    castNetwork = await api('/api/network');
-    $('#lanUrl').textContent = castNetwork.url;
-  } catch (e) { $('#lanUrl').textContent = 'localhost:' + location.port; }
-}
-
-async function loadCastDevices(refresh) {
-  const box = $('#castDevices');
-  box.innerHTML = '<div class="muted">Procurando aparelhos na rede…</div>';
-  try {
-    const data = await api('/api/devices' + (refresh ? '?refresh=1' : ''));
-    castList = data.devices || [];
-    if (!castList.length) {
-      box.innerHTML = `<div class="empty small">Nenhuma TV encontrada agora.<br>Verifique se a TV está na mesma Wi-Fi e se o DLNA/UPnP está ligado.<br>Você também pode usar o endereço do navegador abaixo.</div>`;
-      await updateCastOwner();
-      return;
-    }
-    box.innerHTML = castList.map((d, i) => `<button class="castdevice ${castingDevice === d.location ? 'on' : ''}" onclick="castToDevice(${i})">
-      <span class="casticon">📺</span>
-      <span><b>${esc(d.name)}</b><small>${esc(d.model || d.location)}</small></span>
-      <span class="castgo">▶</span>
-    </button>`).join('');
-  } catch (e) {
-    box.innerHTML = `<div class="empty small">Erro ao procurar: ${esc(e.message)}</div>`;
-  }
-  await updateCastOwner();
-}
-
-async function updateCastOwner() {
-  const box = $('#castOwner');
-  if (!box) return;
-  const dev = castingDevice || castList[0]?.location;
-  if (!dev) { box.textContent = ''; return; }
-  try {
-    const o = await api('/api/tv/owner?device=' + encodeURIComponent(dev));
-    box.innerHTML = o.owner
-      ? `📺 TV ocupada por <b>${esc(o.name || userName(o.owner))}</b>`
-      : `Transmitindo como <b>${esc(userName())}</b>`;
-  } catch (e) { box.textContent = ''; }
-}
-
-async function castToDevice(indexOrManual) {
-  const device = typeof indexOrManual === 'number'
-    ? castList[indexOrManual]?.location : indexOrManual;
-  if (!device || !state.player) { toast('Nenhum aparelho ou vídeo selecionado'); return; }
-  const box = $('#castDevices');
-  try {
-    if (!state.item) throw new Error('Abra um episódio antes de transmitir');
-    // TVs nao tocam HLS: o servidor converte para MP4 e guarda em cache.
-    let info = await apiPost('/api/tv/prepare', {
-      host: state.item.host, param: state.seasonParam, ep: state.ep,
-      movie: state.item.category === 'movie', quality: state.quality || '720p'
-    });
-    if (info.error) throw new Error(info.error);
-    while (info.status === 'preparing') {
-      box.innerHTML = `<div class="muted">Preparando o vídeo para a TV… ${info.progress || 0}%</div>`;
-      await new Promise(r => setTimeout(r, 1500));
-      info = await api('/api/tv/status?key=' + encodeURIComponent(info.key));
-      if (info.error) throw new Error(info.error);
-    }
-    if (info.status !== 'ready') throw new Error('Não foi possível preparar o vídeo');
-    box.innerHTML = '<div class="muted">Mandando para a TV…</div>';
-    const url = (castNetwork?.url || location.origin) + info.url;
-    const castBody = { device, url, title: $('#playerTitle').textContent || 'LYPlay' };
-    let r;
-    try {
-      r = await apiPost('/api/cast', castBody);
-    } catch (e) {
-      if (!e.owner) throw e;
-      if (!confirm(`A TV está com ${e.name || userName(e.owner)}. Assumir a transmissão?`)) throw e;
-      r = await apiPost('/api/cast', { ...castBody, takeover: true });
-    }
-    castingDevice = device;
-    state.player.pause();
-    const nome = r.device?.name || 'a TV';
-    if (store.get('autoNext', true) && state.item.category !== 'movie') {
-      await apiPost('/api/tv/autonext/start', {
-        device, takeover: true, host: state.item.host, param: state.seasonParam,
-        ep: state.ep, movie: false, quality: state.quality || '720p',
-        seasons: state.seasons || [], itemId: state.item.id,
-        baseTitle: titleOf(state.item)
-      }).catch(() => {});
-      toast('Transmitindo como ' + userName() + ' para ' + nome + ' · próximo automático ligado');
-    } else {
-      toast('Transmitindo como ' + userName() + ' para ' + nome + ' em MP4');
-    }
-    await loadCastDevices(false);
-  } catch (e) {
-    if (e.owner) toast('A TV está com ' + (e.name || userName(e.owner)));
-    else toast('Não deu para transmitir: ' + e.message);
-    if (castList.length) await loadCastDevices(false);
-  }
-}
-
-async function stopCasting() {
-  if (!castingDevice) { toast('Nenhuma transmissão ativa'); return; }
-  try {
-    await apiPost('/api/tv/autonext/stop', { device: castingDevice, user: currentUser });
-    await apiPost('/api/cast/stop', { device: castingDevice, user: currentUser });
-    castingDevice = null;
-    toast('Transmissão parada');
-    await loadCastDevices(false);
-  } catch (e) {
-    if (e.owner) toast('A TV está com ' + (e.name || userName(e.owner)));
-    else toast('Erro: ' + e.message);
-  }
-}
-
-async function copyLan() {
-  const url = $('#lanUrl').textContent;
-  try {
-    await navigator.clipboard.writeText(url);
-    toast('Endereço copiado!');
-  } catch {
-    const t = document.createElement('textarea');
-    t.value = url; document.body.appendChild(t); t.select();
-    document.execCommand('copy'); t.remove();
-    toast('Endereço copiado!');
-  }
-}
-
-/* ---------------- eventos ---------------- */
 
 let toastTimer;
 function toast(msg) {
@@ -931,6 +1494,25 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
 }
 
+/* Sessao vem do cookie HttpOnly: bootstrap decide se mostra login ou biblioteca. */
+async function bootstrap() {
+  try {
+    const d = await api('/api/auth/me');
+    me = Object.assign({}, d.user, { csrf: d.csrf || csrfToken() });
+  } catch (e) {
+    me = null;
+  }
+  renderProfileButton();
+  if (!me) {
+    $('#loading').textContent = 'Entre na sua conta para carregar a biblioteca.';
+    showLogin();
+    return;
+  }
+  hideLogin();
+  await loadState();
+  await loadLibrary();
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   renderProfileButton();
   $('#profileBtn').onclick = e => {
@@ -938,9 +1520,22 @@ document.addEventListener('DOMContentLoaded', () => {
     renderProfileMenu();
     $('#profileMenu').classList.toggle('open');
   };
+  $('#profileMenu').addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    $('#profileMenu').classList.remove('open');
+    if (b.id === 'menuLogin') showLogin();
+    if (b.id === 'menuChangePass') changePassword();
+    if (b.id === 'menuAdmin') openAdmin();
+    if (b.id === 'menuLogout') doLogout();
+  });
   document.addEventListener('click', e => {
     if (!e.target.closest('.profile-wrap')) $('#profileMenu').classList.remove('open');
   });
+  $('#loginForm').addEventListener('submit', doLogin);
+  $('#closeAdmin').onclick = closeAdmin;
+  $('#createUserForm').addEventListener('submit', createUser);
+  $('#adminUsers').addEventListener('click', adminAction);
   $$('.tab').forEach(b => b.onclick = () => {
     if ($('#detail').classList.contains('open')) closeDetail();
     ui.tab = b.dataset.tab; renderGrid(); updateNav();
@@ -973,25 +1568,42 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#prevEp').onclick = prevEpisode;
   $('#nextEp').onclick = nextEpisode;
   $('#fullscreenBtn').onclick = toggleFullscreen;
-  window.addEventListener('resize', syncPlayerLayout);
-  syncPlayerLayout();
+  castBindUi();
+  let layoutResizeTimer;
+  window.addEventListener('resize', () => {
+    syncPlayerLayout();
+    // Reavalia a largura apenas sem escolha manual: orientacao/resize nunca
+    // apagam a preferencia que o usuario definiu neste navegador.
+    if (window.LYPlayLayout && window.LYPlayLayout.read()) return;
+    clearTimeout(layoutResizeTimer);
+    layoutResizeTimer = setTimeout(applyLayout, 120);
+  });
+  window.addEventListener('orientationchange', () => {
+    if (window.LYPlayLayout && window.LYPlayLayout.read()) return;
+    setTimeout(applyLayout, 200);
+  });
+  applyLayout();
   $('#qualitySel').onchange = e => setQuality(e.target.value);
   $('#subSel').onchange = e => setSubtitle(e.target.value);
-  $('#castBtn').onclick = openCast;
-  $('#closeCast').onclick = closeCast;
-  $('#refreshCast').onclick = () => loadCastDevices(true);
-  $('#stopCast').onclick = stopCasting;
-  $('#castManualBtn').onclick = () => castToDevice($('#castManual').value.trim());
-  $('#copyLan').onclick = copyLan;
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      if ($('#castModal').classList.contains('open')) closeCast();
+      // O modal de login e obrigatorio: nao fecha com Esc.
+      if ($('#adminModal').classList.contains('open')) closeAdmin();
+      else if ($('#castModal').classList.contains('open')) closeCastPanel();
       else if ($('#player').classList.contains('open')) closePlayer(false);
       else if ($('#linksModal').classList.contains('open')) closeLinks();
       else if ($('#detail').classList.contains('open')) closeDetail();
     }
     if (!state.player || !$('#player').classList.contains('open')) return;
     if (['INPUT', 'SELECT'].includes(document.activeElement.tagName)) return;
+    if (castState.active) {
+      if (e.key === 'n' || e.key === 'N') { toast('Pare a transmissão para trocar de episódio'); e.preventDefault(); }
+      if (e.key === 'p' || e.key === 'P') { toast('Pare a transmissão para trocar de episódio'); e.preventDefault(); }
+      if (e.key === 'ArrowRight') { castSeekBy(10); e.preventDefault(); }
+      if (e.key === 'ArrowLeft') { castSeekBy(-10); e.preventDefault(); }
+      if (e.key === ' ') { castToggle(); e.preventDefault(); }
+      return;
+    }
     if (e.key === 'n' || e.key === 'N') { nextEpisode(); e.preventDefault(); }
     if (e.key === 'p' || e.key === 'P') { prevEpisode(); e.preventDefault(); }
     if (e.key === 'ArrowRight') { state.player.currentTime += 10; e.preventDefault(); }
@@ -999,5 +1611,5 @@ document.addEventListener('DOMContentLoaded', () => {
     if (e.key === 'f' || e.key === 'F') { toggleFullscreen(); e.preventDefault(); }
     if (e.key === ' ') { state.player.paused ? state.player.play() : state.player.pause(); e.preventDefault(); }
   });
-  loadUsers().finally(() => loadState().finally(loadLibrary));
+  bootstrap();
 });

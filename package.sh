@@ -8,15 +8,28 @@ VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 NAME="lyplay-v${VERSION}"
 STAGE="${TMPDIR:-/tmp}/${NAME}-$$"
 
-# Whitelist: nada de state/, state.json, tv_cache/ ou arquivos de teste entra aqui.
+# Whitelist: nada de links.txt, users.json, sessions.json, state/, state.json,
+# tv_cache/ ou arquivos de teste entra no pacote publicado.
 FILES=(
   server.py
+  auth.py
+  netguard.py
+  storage.py
+  bytecache.py
+  diagnostics.py
+  wsgi.py
   static/app.js
+  static/app.compat.js
+  static/hls.min.js
+  static/hls.LICENSE.txt
+  static/favicon.ico
+  static/favicon.png
   static/index.html
   static/style.css
-  links.txt
   README.md
   VERSION
+  requirements.txt
+  .env.example
   install.sh
   install_autostart.sh
   start.sh

@@ -2,9 +2,52 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#090b12">
   <title>LYPlay — seus animes e filmes, do seu jeito</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+  <link rel="alternate icon" type="image/png" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/favicon.png">
+  <script>
+  /* Aplica o layout ANTES do CSS e do body: evita o flash do modo errado.
+     A preferencia manual e do navegador, nunca da conta/atualizacao no servidor. */
+  (function () {
+    var KEY = 'lyplay:layout';
+    function read() {
+      try {
+        var raw = localStorage.getItem(KEY);
+        if (!raw) return null;
+        var v = JSON.parse(raw);
+        return (v === 'mobile' || v === 'desktop') ? v : null;
+      } catch (e) { return null; }
+    }
+    function write(mode) {
+      if (mode !== 'mobile' && mode !== 'desktop') return;
+      try { localStorage.setItem(KEY, JSON.stringify(mode)); } catch (e) {}
+    }
+    function detect() {
+      var w = window.innerWidth || document.documentElement.clientWidth || 0;
+      if (w && w < 720) return 'mobile';
+      if (w && w < 1024) return 'tablet';
+      return 'desktop';
+    }
+    function apply() {
+      var manual = read();
+      var detected = detect();
+      var mode = manual || detected;
+      var root = document.documentElement;
+      root.setAttribute('data-layout', mode);
+      root.classList.remove('layout-mobile', 'layout-tablet', 'layout-desktop');
+      root.classList.add('layout-' + mode);
+      return { manual: manual, detected: detected, mode: mode };
+    }
+    var initial = apply();
+    window.LYPlayLayout = {
+      key: KEY, read: read, write: write, detect: detect, apply: apply,
+      initial: initial
+    };
+  })();
+  </script>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -24,7 +67,7 @@
     <button class="iconbtn" id="linksBtn" title="Meus links">🔗 Links</button>
     <button class="iconbtn" id="reloadBtn" title="Recarregar links.txt">⟳</button>
     <div class="profile-wrap">
-      <button class="iconbtn profile" id="profileBtn" title="Trocar de usuário">👤 Leonardo ▾</button>
+      <button class="iconbtn profile" id="profileBtn" title="Conta e permissões">👤 Entrar ▾</button>
       <div class="profile-menu" id="profileMenu"></div>
     </div>
   </header>
@@ -61,12 +104,14 @@
         </div>
         <div id="quickAddHint" class="muted small">Cole um link <code>/detail/</code> e aperte Enter ou “Adicionar”. Ele entra no <code>links.txt</code> na hora.</div>
       </div>
-      <hr class="links-sep">
-      <p class="muted">Edite a lista completa abaixo (um link por linha) e salve tudo de uma vez:</p>
-      <textarea id="linksText" spellcheck="false" placeholder="https://site.com/pt/detail/drama/..."></textarea>
-      <div class="links-actions">
-        <button class="btn primary" id="saveLinks">Salvar e atualizar biblioteca</button>
-        <button class="btn" id="cancelLinks">Cancelar</button>
+      <div id="linksFullEditor">
+        <hr class="links-sep">
+        <p class="muted">Edite a lista completa abaixo (um link por linha) e salve tudo de uma vez:</p>
+        <textarea id="linksText" spellcheck="false" placeholder="https://site.com/pt/detail/drama/..."></textarea>
+        <div class="links-actions">
+          <button class="btn primary" id="saveLinks">Salvar e atualizar biblioteca</button>
+          <button class="btn" id="cancelLinks">Cancelar</button>
+        </div>
       </div>
     </div>
   </div>
@@ -83,10 +128,10 @@
       <div class="t"><b id="playerTitle"></b><small id="playerSub"></small></div>
       <button class="iconbtn" id="prevEp" title="Episódio anterior (P)">⏮</button>
       <button class="iconbtn" id="nextEp" title="Próximo episódio / pular créditos (N)">⏭</button>
+      <button class="iconbtn" id="castBtn" title="Transmitir para Chromecast" hidden>📺 Cast</button>
       <button class="iconbtn" id="fullscreenBtn" title="Tela cheia (F)">⛶</button>
       <select id="qualitySel" title="Qualidade" onchange="setQuality(this.value)"></select>
       <select id="subSel" title="Legendas" onchange="setSubtitle(this.value)"></select>
-      <button class="iconbtn" id="castBtn" title="Transmitir para a TV">📺 TV</button>
       <button class="iconbtn" id="closePlayer" title="Fechar (Esc)">✕</button>
     </div>
     <div class="player-body">
@@ -103,30 +148,106 @@
   </div>
 
   <div class="overlay" id="castModal">
-    <div class="links-panel">
+    <div class="links-panel cast-panel">
       <button class="closex" id="closeCast">×</button>
-      <h2>📺 Transmitir para a TV</h2>
-      <p class="muted">Encontramos aparelhos na sua rede (Smart TVs,boxes com DLNA/UPnP). Escolha um para mandar o vídeo que está tocando.</p>
-      <div id="castDevices"><div class="muted">Procurando aparelhos…</div></div>
-      <div id="castOwner" class="cast-owner"></div>
-      <div class="cast-refresh">
-        <button class="btn" id="refreshCast">⟳ Procurar de novo</button>
-        <button class="btn" id="stopCast" title="Parar na TV">⏹ Parar transmissão</button>
+      <h2>📺 Transmitir</h2>
+      <p class="muted" id="castStatus">Toque em conectar para procurar um Chromecast na rede.</p>
+      <div id="castNow" hidden>
+        <div class="cast-now">
+          <b id="castTitle"></b>
+          <small id="castDevice"></small>
+        </div>
+        <div class="cast-progress">
+          <input type="range" id="castSeek" min="0" max="1000" step="1" value="0" title="Progresso">
+          <div class="cast-times"><span id="castElapsed">0:00</span><span id="castTotal">0:00</span></div>
+        </div>
+        <div class="cast-controls">
+          <button class="btn" id="castBack" title="Voltar 10 segundos">⏪ 10s</button>
+          <button class="btn primary" id="castPlay">▶ Reproduzir</button>
+          <button class="btn" id="castFwd" title="Avançar 10 segundos">10s ⏩</button>
+        </div>
       </div>
-      <details class="cast-manual">
-        <summary>Não achou sua TV? Ver manual / outro aparelho</summary>
-        <input id="castManual" placeholder="http://192.168.0.10:8080/description.xml">
-        <button class="btn" id="castManualBtn">Usar este endereço</button>
-      </details>
-      <div class="lan-card">
-        <b>Acessar o LYPlay em outro aparelho</b>
-        <p class="muted">Abra este endereço no celular ou no navegador da TV (na mesma Wi-Fi):</p>
-        <div class="lan-url"><code id="lanUrl">Carregando…</code><button class="btn" id="copyLan">Copiar</button></div>
+      <div class="cast-actions">
+        <button class="btn primary" id="castConnect">Conectar a um Chromecast</button>
+        <button class="btn" id="castStop" hidden>Parar transmissão</button>
       </div>
+      <p class="muted small">Funciona com Chromecast, Google TV e TVs Android. A Samsung
+        integrada não possui Google Cast; nesse caso use um Chromecast externo.</p>
+    </div>
+  </div>
+
+  <div class="overlay open" id="loginModal">
+    <div class="links-panel login-panel">
+      <h2>🔒 LYPlay privado</h2>
+      <p class="muted">Entre com a conta que o administrador criou para você.</p>
+      <form id="loginForm">
+        <label for="loginUser">Usuário</label>
+        <input id="loginUser" autocomplete="username" spellcheck="false" required>
+        <label for="loginPass">Senha</label>
+        <input id="loginPass" type="password" autocomplete="current-password" required>
+        <label class="remember-row"><input type="checkbox" id="rememberMe"> Continuar logado neste navegador</label>
+        <p class="login-error" id="loginError"></p>
+        <button class="btn primary" type="submit">Entrar</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="overlay" id="adminModal">
+    <div class="links-panel">
+      <button class="closex" id="closeAdmin">×</button>
+      <h2>⚙ Administração</h2>
+      <p class="muted">Contas privadas e manutenção. Nenhuma conta é criada por visitantes.</p>
+      <div id="adminStatus" class="muted small"></div>
+      <hr class="links-sep">
+      <h3>Criar conta</h3>
+      <form id="createUserForm">
+        <div class="quick-row">
+          <input id="newUserId" placeholder="usuário (ex.: maria)" required>
+          <input id="newUserName" placeholder="nome de exibição" required>
+        </div>
+        <div class="quick-row">
+          <div class="field">
+            <label for="newUserPass">Senha</label>
+            <input id="newUserPass" type="password" placeholder="mín. 10 caracteres" autocomplete="new-password" required>
+          </div>
+          <div class="field">
+            <label for="newUserRole">Perfil</label>
+            <select id="newUserRole">
+              <option value="guest">Convidado</option>
+              <option value="admin">Administrador</option>
+            </select>
+          </div>
+        </div>
+        <button class="btn primary" type="submit">Criar conta</button>
+      </form>
+      <hr class="links-sep">
+      <h3>Usuários</h3>
+      <div id="adminUsers" class="muted">Carregando…</div>
     </div>
   </div>
 
   <div id="toast"></div>
-  <script src="/app.js"></script>
+  <!-- Google Cast oficial: o botao so aparece quando o SDK esta disponivel.
+       Em TVs antigas/HTTP local o SDK pode nao carregar; o player segue normal. -->
+  <script>
+  window.__lyplayCastAvailable = false;
+  window.__onGCastApiAvailable = function (available) {
+    window.__lyplayCastAvailable = !!available;
+    try {
+      document.dispatchEvent(new CustomEvent('lyplay-cast-ready', { detail: !!available }));
+    } catch (e) { /* navegador antigo: o app consulta a flag ao iniciar */ }
+  };
+  </script>
+  <script async src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
+  <!-- hls.js: TVs/navegadores antigos nao tocam .m3u8 direto no <video>. -->
+  <script src="/hls.min.js"></script>
+  <script>
+  /* TV antiga (Chromium < 55) nao entende async/await: usa a versao transpilada. */
+  (function () {
+    var legacy = false;
+    try { new Function('return async function(){};'); } catch (e) { legacy = true; }
+    document.write('<script src="' + (legacy ? '/app.compat.js' : '/app.js') + '"><\/script>');
+  })();
+  </script>
 </body>
 </html>

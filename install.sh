@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Instalador do LYPlay a partir do pacote de release (v1.0.1+).
-# Preserva links.txt, progresso (state/) e cache da TV ja existentes.
+# Instalador do LYPlay (v1.1+): versao privada, com login.
+# Preserva links.txt, contas, sessoes e progresso (state/) ja existentes.
+# Nunca copia links.txt/users.json/sessions.json do pacote e nunca cria um
+# catalogo vazio: a migracao so acontece se o destino ainda nao existir, com backup.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
@@ -14,28 +16,43 @@ if [ -z "$PY" ]; then
 fi
 
 echo "Instalando LYPlay v${VERSION} em: $DEST"
-mkdir -p "$DEST/static" "$DEST/state" "$DEST/tv_cache"
+mkdir -p "$DEST/static" "$DEST/state"
 
 # --- codigo da aplicacao (sempre atualizado) ---
-cp -f "$SRC/server.py" "$SRC/README.md" "$SRC/VERSION" "$SRC/start.sh" "$SRC/install.sh" "$SRC/install_autostart.sh" "$DEST/"
-cp -f "$SRC/static/app.js" "$SRC/static/index.html" "$SRC/static/style.css" "$DEST/static/"
+cp -f "$SRC/server.py" "$SRC/auth.py" "$SRC/netguard.py" "$SRC/storage.py" \
+      "$SRC/bytecache.py" "$SRC/diagnostics.py" \
+      "$SRC/wsgi.py" "$SRC/requirements.txt" "$SRC/.env.example" \
+      "$SRC/README.md" "$SRC/VERSION" "$SRC/start.sh" "$SRC/install.sh" \
+      "$SRC/install_autostart.sh" "$DEST/"
+cp -f "$SRC/static/app.js" "$SRC/static/app.compat.js" \
+      "$SRC/static/hls.min.js" "$SRC/static/hls.LICENSE.txt" \
+      "$SRC/static/favicon.ico" "$SRC/static/favicon.png" \
+      "$SRC/static/index.html" "$SRC/static/style.css" "$DEST/static/"
 chmod +x "$DEST/start.sh" "$DEST/install.sh" "$DEST/install_autostart.sh" 2>/dev/null || true
 
 # --- dados do usuario (nunca sobrescritos) ---
-if [ ! -f "$DEST/links.txt" ] && [ -f "$SRC/links.txt" ]; then
-  cp -f "$SRC/links.txt" "$DEST/links.txt"
+# O pacote nao contem links.txt/users.json/sessions.json. NUNCA criamos um
+# links.txt vazio: se houver catalogo local, ele e migrado com backup e somente
+# quando o destino ainda nao tiver arquivo (LYPLAY_DATA_DIR e respeitado).
+if [ -f "$SRC/links.txt" ]; then
+  "$PY" "$DEST/server.py" migrate-links --from "$SRC/links.txt" || {
+    echo "Falha na migracao segura do catalogo; instalacao abortada." >&2
+    exit 1
+  }
 fi
 
 # Se estiver instalando em cima da pasta antiga do projeto, aproveita o progresso.
 if [ -d "$SRC/state" ]; then
   cp -an "$SRC/state/." "$DEST/state/" 2>/dev/null || true
 fi
-# Migra tambem o progresso de uma instalacao anterior apontada pelo servico.
+# Migra tambem o progresso e, se houver, o catalogo de uma instalacao anterior.
 OLD_DIR="$(systemctl --user show lyplay.service -p WorkingDirectory --value 2>/dev/null || true)"
 if [ -n "$OLD_DIR" ] && [ "$OLD_DIR" != "$DEST" ] && [ -d "$OLD_DIR/state" ]; then
   cp -an "$OLD_DIR/state/." "$DEST/state/" 2>/dev/null || true
-  if [ ! -f "$DEST/links.txt" ] && [ -f "$OLD_DIR/links.txt" ]; then
-    cp -f "$OLD_DIR/links.txt" "$DEST/links.txt"
+fi
+if [ -n "$OLD_DIR" ] && [ "$OLD_DIR" != "$DEST" ] && [ -f "$OLD_DIR/links.txt" ]; then
+  if ! "$PY" "$DEST/server.py" migrate-links --from "$OLD_DIR/links.txt"; then
+    echo "AVISO: nao foi possivel migrar o catalogo da instalacao anterior." >&2
   fi
 fi
 
@@ -47,13 +64,16 @@ mkdir -p "$(dirname "$SERVICE")" "$(dirname "$AUTOSTART")" "$(dirname "$APPS")"
 
 cat > "$SERVICE" <<EOF
 [Unit]
-Description=LYPlay - player local de animes e filmes
+Description=LYPlay - player privado de animes e filmes
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=$DEST
+# Padrao seguro: so este computador. Para LAN/TV, troque para 0.0.0.0
+# e restrinja a porta 8000 no firewall.
+Environment=LYPLAY_BIND=127.0.0.1
 ExecStart=$PY -u $DEST/server.py
 Restart=on-failure
 RestartSec=3
@@ -101,4 +121,8 @@ else
 fi
 
 echo "Pronto! Abra: http://localhost:8000"
-echo "Seus dados ficam em: $DEST/state  (links em $DEST/links.txt)"
+if [ ! -f "$DEST/users.json" ]; then
+  echo "Primeiro acesso: crie o administrador com senha interativa:"
+  echo "  cd $DEST && python3 server.py setup-admin"
+fi
+echo "Seus dados ficam em: $DEST (links em links.txt, contas em users.json, progresso em state/)"

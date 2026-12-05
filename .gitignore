@@ -1,9 +1,24 @@
 # Dados pessoais / progresso real (nunca publicar)
+links.txt
+users.json
+sessions.json
+cast_secret
 state/
 state.json
+backups/
+.lyplay.lock
 tv_cache/
+data/
+.env
+*.env
+*.pem
+*.key
+*.bak
+*.backup
 
 # Python
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 

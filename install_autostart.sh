@@ -11,13 +11,16 @@ mkdir -p "$(dirname "$SERVICE")" "$(dirname "$AUTOSTART")"
 
 cat > "$SERVICE" <<EOF
 [Unit]
-Description=LYPlay - player local de animes e filmes
+Description=LYPlay - player privado de animes e filmes
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=$DIR
+# Padrao seguro: so este computador. Para LAN/TV, troque para 0.0.0.0
+# e restrinja a porta 8000 no firewall.
+Environment=LYPLAY_BIND=127.0.0.1
 ExecStart=/usr/bin/python3 -u $DIR/server.py
 Restart=on-failure
 RestartSec=3

@@ -1,0 +1,3 @@
+# O modo local (python3 server.py) usa apenas a biblioteca padrão do Python.
+# Para hospedagem com Gunicorn (WSGI), instale:
+gunicorn>=21.2,<24

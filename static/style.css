@@ -49,7 +49,7 @@ nav { display: flex; gap: 4px; }
 .iconbtn:hover { color: var(--text); border-color: var(--accent2); }
 .iconbtn.on { color: #fff; border-color: var(--accent); background: #ff4d6d22; }
 
-/* perfis (sem login) */
+/* conta (sessao autenticada) */
 .profile-wrap { position: relative; }
 .profile { color: #fff; border-color: var(--accent2); white-space: nowrap; }
 .profile-menu {
@@ -154,8 +154,6 @@ h2.sec::before { content: ''; width: 4px; height: 20px; background: var(--accent
 
 /* player */
 #player { z-index: 200; background: #000; display: none; grid-template-rows: auto minmax(0, 1fr); }
-/* O modal de cast abre de dentro do player, entao precisa ficar acima dele. */
-#castModal { z-index: 300; }
 #player.open { display: grid; }
 .player-head { position: sticky; top: 0; z-index: 6; display: flex; align-items: center; gap: 10px; padding: 10px 18px; background: #0d1018; border-bottom: 1px solid var(--line); }
 .player-head .t { flex: 1; min-width: 0; }
@@ -188,6 +186,21 @@ h2.sec::before { content: ''; width: 4px; height: 20px; background: var(--accent
 .episodes.side .ep { flex-shrink: 0; }
 .shortcuts { padding: 12px 14px; color: var(--muted); font-size: 10px; line-height: 1.8; border-top: 1px solid var(--line); flex-shrink: 0; }
 .shortcuts kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+
+/* Chromecast: painel de controle do aparelho remoto. */
+#castModal { z-index: 300; }
+.cast-panel { max-width: 520px; }
+.cast-now { display: flex; flex-direction: column; gap: 3px; padding: 14px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel2); }
+.cast-now b { font-size: 15px; line-height: 1.4; }
+.cast-now small { color: var(--muted); font-size: 12px; }
+.cast-progress { margin: 4px 0 14px; }
+.cast-progress input[type="range"] { width: 100%; accent-color: var(--accent); }
+.cast-times { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 4px; }
+.cast-controls, .cast-actions { display: flex; gap: 9px; flex-wrap: wrap; }
+.cast-controls { margin-bottom: 16px; }
+.cast-controls .btn { flex: 1; min-width: 96px; }
+.cast-actions .btn { flex: 1; }
+.cast-panel .small { margin-top: 14px; line-height: 1.6; }
 
 /* explorar */
 .explore-help {
@@ -229,43 +242,31 @@ h2.sec::before { content: ''; width: 4px; height: 20px; background: var(--accent
 #linksText:focus { border-color: var(--accent2); }
 .links-actions { display: flex; gap: 10px; margin-top: 16px; }
 
-/* transmitir para TV */
-#castDevices { display: flex; flex-direction: column; gap: 8px; margin: 16px 0; }
-.castdevice {
-  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;
-  background: var(--panel2); border: 1px solid var(--line); color: var(--text);
-  border-radius: 10px; padding: 12px 14px; transition: .15s;
+/* login / conta / administracao */
+.login-panel { max-width: 420px; }
+.login-panel label { display: block; font-weight: 700; font-size: 12px; margin: 12px 0 6px; }
+.login-panel .remember-row { display: flex; align-items: center; gap: 8px; font-weight: 500; font-size: 13px; margin: 14px 0 6px; cursor: pointer; }
+.login-panel .remember-row input { width: auto; margin: 0; }
+.login-panel input, .login-panel select, #createUserForm input, #createUserForm select {
+  width: 100%; background: #0d1018; color: var(--text); border: 1px solid var(--line);
+  border-radius: 9px; padding: 11px 12px; font-size: 13px; outline: none;
 }
-.castdevice:hover { border-color: var(--accent2); background: #222a3d; }
-.castdevice.on { border-color: var(--accent); background: #ff4d6d18; }
-.castdevice .casticon { font-size: 22px; }
-.castdevice b { display: block; font-size: 14px; }
-.castdevice small { display: block; color: var(--muted); font-size: 11px; margin-top: 3px; word-break: break-all; }
-.castdevice .castgo { margin-left: auto; color: var(--accent); font-size: 14px; }
-.cast-refresh { display: flex; gap: 8px; flex-wrap: wrap; }
-.cast-owner { margin-top: 10px; font-size: 12px; color: var(--muted); }
-.cast-owner b { color: #fff; }
-.cast-manual { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
-.cast-manual summary { cursor: pointer; color: var(--muted); font-size: 12px; }
-.cast-manual input {
-  width: 100%; margin-top: 12px; background: #0d1018; color: #d5e0ff;
-  border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px;
-  font-size: 12px; outline: none;
+.login-panel input:focus, #createUserForm input:focus { border-color: var(--accent2); }
+.login-panel form > .btn { width: 100%; margin-top: 16px; }
+.login-error { color: var(--accent) !important; min-height: 18px; margin: 10px 0 0 !important; }
+#adminModal h3 { font-size: 14px; margin: 18px 0 10px; }
+#createUserForm { display: flex; flex-direction: column; gap: 8px; }
+#createUserForm .field { flex: 1; min-width: 0; }
+#createUserForm .field label { display: block; font-weight: 700; font-size: 12px; margin-bottom: 6px; }
+#createUserForm .btn { align-self: flex-start; }
+.admin-user {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: var(--panel2); border: 1px solid var(--line); border-radius: 9px;
+  padding: 9px 11px; margin-bottom: 6px; font-size: 12px;
 }
-.cast-manual input:focus { border-color: var(--accent2); }
-.cast-manual .btn { margin-top: 8px; padding: 9px 14px; font-size: 12px; }
-.lan-card {
-  margin-top: 20px; padding: 16px; border-radius: 12px;
-  border: 1px solid var(--line); background: linear-gradient(120deg, #171d2e, #121622);
-}
-.lan-card b { font-size: 13px; }
-.lan-card p { margin: 6px 0 12px !important; }
-.lan-url { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.lan-url code {
-  flex: 1; min-width: 200px; background: #0d1018; border: 1px solid var(--line);
-  border-radius: 8px; padding: 10px 12px; color: #9fe3ff; font-size: 13px; word-break: break-all;
-}
-.lan-url .btn { padding: 9px 14px; font-size: 12px; }
+.admin-user b { color: #fff; }
+.admin-user .btn { padding: 6px 10px; font-size: 11px; margin-left: auto; }
+.user-role { color: var(--accent); font-size: 10px; font-weight: 800; }
 .empty.small { padding: 18px; font-size: 12px; line-height: 1.7; border: 1px dashed var(--line); border-radius: 10px; }
 
 #toast {
@@ -275,28 +276,94 @@ h2.sec::before { content: ''; width: 4px; height: 20px; background: var(--accent
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
-/* Modo celular manual: so entra quando o botao 📱 e clicado.
-   PC e TV continuam exatamente com o layout padrao. */
-body.mobile-mode header { gap: 10px; padding: 10px 4vw; flex-wrap: wrap; }
-body.mobile-mode .logo { font-size: 20px; }
-body.mobile-mode nav {
+/* ---------------- responsividade ----------------
+   O modo vem de html[data-layout], definido por script inline no <head>
+   ANTES deste CSS. Assim a primeira pintura ja usa o layout correto.
+
+   desktop = layout original (inalterado); tablet = intermediario;
+   mobile = compacto. Nao usamos @media para trocar de modo: a escolha
+   manual no navegador tem sempre prioridade sobre a largura atual. */
+html[data-layout="mobile"], html[data-layout="mobile"] body { overflow-x: hidden; }
+
+html[data-layout="mobile"] header { gap: 10px; padding: 10px 4vw; flex-wrap: wrap; }
+html[data-layout="mobile"] .logo { font-size: 20px; }
+html[data-layout="mobile"] nav {
   order: 2; width: 100%; display: grid;
   grid-template-columns: repeat(3, 1fr); gap: 6px;
 }
-body.mobile-mode .tab { width: 100%; text-align: center; font-size: 12px; padding: 8px 6px; }
-body.mobile-mode .searchbox { order: 3; width: 100%; margin-left: 0; }
-body.mobile-mode .searchbox input { width: 100%; }
-body.mobile-mode .iconbtn { padding: 8px 10px; font-size: 12px; }
-body.mobile-mode .profile { margin-left: auto; }
-body.mobile-mode main { padding: 20px 4vw 70px; }
-body.mobile-mode #grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 16px 10px; }
-body.mobile-mode .quick-row { flex-direction: column; }
-body.mobile-mode .quick-row .btn { width: 100%; }
-body.mobile-mode .links-panel { margin: 4vh 12px; padding: 20px; }
-body.mobile-mode .player-body { grid-template-columns: 1fr; grid-template-rows: 42vh minmax(0, 1fr); }
-body.mobile-mode .player-side { border-left: 0; border-top: 1px solid var(--line); }
-body.mobile-mode .detail-hero { flex-direction: column; padding: 60px 20px 20px; min-height: 0; }
-body.mobile-mode .detail-poster { width: 130px; min-width: 130px; }
-body.mobile-mode .detail-text h1 { font-size: 23px; }
-body.mobile-mode .episodes { padding: 14px 20px 24px; }
-body.mobile-mode .season-tabs { padding: 14px 20px 0; }
+html[data-layout="mobile"] .tab {
+  width: 100%; text-align: center; font-size: 12px; padding: 10px 4px;
+}
+html[data-layout="mobile"] .searchbox { order: 3; width: 100%; margin-left: 0; }
+html[data-layout="mobile"] .searchbox input { width: 100%; }
+html[data-layout="mobile"] .iconbtn { padding: 9px 10px; font-size: 12px; }
+html[data-layout="mobile"] .profile-wrap { margin-left: auto; }
+html[data-layout="mobile"] .profile { margin-left: 0; }
+html[data-layout="mobile"] .profile-menu {
+  right: 0; left: auto; max-width: calc(100vw - 8vw);
+}
+html[data-layout="mobile"] main { padding: 18px 4vw 80px; }
+html[data-layout="mobile"] h2.sec { margin: 24px 0 12px; font-size: 18px; }
+html[data-layout="mobile"] #grid {
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 16px 10px;
+}
+html[data-layout="mobile"] .continue-card { min-width: 280px; max-width: 280px; }
+html[data-layout="mobile"] .quick-row { flex-direction: column; }
+html[data-layout="mobile"] .quick-row .btn { width: 100%; }
+html[data-layout="mobile"] .links-panel,
+html[data-layout="mobile"] .login-panel {
+  max-width: none; margin: 0; min-height: 100vh; min-height: 100dvh;
+  border-radius: 0; padding: 20px 16px;
+}
+html[data-layout="mobile"] .detail-inner {
+  max-width: none; margin: 0; min-height: 100vh; min-height: 100dvh;
+  border-radius: 0;
+}
+html[data-layout="mobile"] .overlay { height: 100vh; height: 100dvh; }
+html[data-layout="mobile"] .detail-hero {
+  flex-direction: column; padding: 56px 16px 18px; min-height: 0; gap: 16px;
+}
+html[data-layout="mobile"] .detail-poster { width: 120px; min-width: 120px; }
+html[data-layout="mobile"] .detail-text h1 { font-size: 23px; }
+html[data-layout="mobile"] .season-tabs { padding: 12px 16px 0; }
+html[data-layout="mobile"] .episodes {
+  grid-template-columns: 1fr; padding: 12px 16px 24px; max-height: none;
+}
+html[data-layout="mobile"] .player-head { flex-wrap: wrap; padding: 8px 10px; }
+html[data-layout="mobile"] .player-head .t { flex-basis: 100%; }
+html[data-layout="mobile"] .player-head select { flex: 1; min-width: 90px; }
+html[data-layout="mobile"] .cast-controls .btn { min-width: 0; }
+html[data-layout="mobile"] .cast-actions { flex-direction: column; }
+html[data-layout="mobile"] .player-body {
+  grid-template-columns: 1fr; grid-template-rows: 42vh minmax(0, 1fr);
+}
+html[data-layout="mobile"] #videoWrap { max-height: 360px; }
+html[data-layout="mobile"] #video { max-height: none; }
+html[data-layout="mobile"] .player-side { border-left: 0; border-top: 1px solid var(--line); }
+html[data-layout="mobile"] .shortcuts { font-size: 9px; padding: 10px 12px; }
+html[data-layout="mobile"] #videoWrap:fullscreen {
+  width: 100vw; height: 100vh; height: 100dvh;
+}
+
+/* Tablet: mantem a identidade do desktop com header em duas linhas,
+   colunas um pouco menores e painéis sem colar nas bordas. */
+html[data-layout="tablet"] header { gap: 12px; padding: 12px 3vw; flex-wrap: wrap; }
+html[data-layout="tablet"] .logo { font-size: 22px; }
+html[data-layout="tablet"] nav { order: 2; width: 100%; justify-content: center; flex-wrap: wrap; }
+html[data-layout="tablet"] .searchbox { margin-left: auto; }
+html[data-layout="tablet"] .searchbox input { width: 200px; }
+html[data-layout="tablet"] main { padding: 24px 3vw 80px; }
+html[data-layout="tablet"] #grid {
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 18px 12px;
+}
+html[data-layout="tablet"] .links-panel,
+html[data-layout="tablet"] .detail-inner { margin-left: 16px; margin-right: 16px; }
+html[data-layout="tablet"] .detail-hero { padding: 24px; gap: 20px; min-height: 0; }
+html[data-layout="tablet"] .detail-poster { width: 160px; min-width: 160px; }
+html[data-layout="tablet"] .detail-text h1 { font-size: 27px; }
+html[data-layout="tablet"] .player-body { grid-template-columns: 1fr 260px; }
+html[data-layout="tablet"] .season-tabs,
+html[data-layout="tablet"] .episodes { padding-left: 20px; padding-right: 20px; }
+
+/* desktop: nenhuma regra extra — e exatamente o layout original. */
+html[data-layout="desktop"] { --layout-mode: desktop; }
