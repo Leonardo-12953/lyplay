@@ -6,6 +6,8 @@ cast_secret
 state/
 state.json
 backups/
+backup_lyplay/
+library-cache.json
 .lyplay.lock
 tv_cache/
 data/

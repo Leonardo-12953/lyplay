@@ -89,9 +89,19 @@ class ResponsividadeTests(unittest.TestCase):
     def test_hlsjs_e_carregado_antes_do_app(self):
         self.assertTrue((ROOT / "static" / "hls.min.js").is_file())
         self.assertIn('src="/hls.min.js"', HTML)
-        self.assertIn("'/app.js'", HTML)
-        self.assertIn("'/app.compat.js'", HTML)
-        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js'"))
+        self.assertIn("'/app.js?v=20261227-busca'", HTML)
+        self.assertIn("'/app.compat.js?v=20261227-busca'", HTML)
+        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js?v=20261227-busca'"))
+
+    def test_busca_por_temporada_e_plural_nos_dois_fronts(self):
+        compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
+        for src in (JS, compat):
+            self.assertIn("normalizeSearchText", src)
+            self.assertIn("searchSeasonQuery", src)
+            self.assertIn("seasonByNumber", src)
+            self.assertIn("preferredParam", src)
+            self.assertIn("seasonCountText", src)
+            self.assertNotIn("temporada(s)", src)
 
     def test_build_compat_para_tv_antiga_esta_presente(self):
         compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")

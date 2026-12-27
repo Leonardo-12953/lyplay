@@ -4,6 +4,7 @@
 Sem dependencias externas para uso local: python3 server.py
 Para producao: gunicorn --workers 2 --threads 8 --bind 127.0.0.1:8000 wsgi:application
 """
+import hashlib
 import ipaddress
 import json
 import mimetypes
@@ -11,7 +12,9 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
@@ -116,6 +119,14 @@ _link_mtime = 0
 _links_cache = []
 _started = time.time()
 
+# Cache persistente SOMENTE da biblioteca (titulos/metadados). Nunca guarda
+# fontes de midia: /api/play e /api/cast/prepare buscam o episodio frescos.
+LIBRARY_CACHE_FILE = "library-cache.json"
+LIBRARY_CACHE_REFRESH_TTL = 300
+_library_refresh_lock = threading.Lock()
+_library_refreshing = False
+_library_last_refresh_attempt = 0.0
+
 # Diagnostico somente-leitura: prazo/entradas por cache, sem expor conteudo.
 diagnostics.register_cache("server._cache", _cache)
 diagnostics.register_cache("server._media_cache", _media_cache)
@@ -149,7 +160,7 @@ def get(url, timeout=25, headers=None):
     return data, {}  # cabecalhos nao sao mais necessarios fora dos proxies
 
 
-def get_source(url, timeout=25, headers=None):
+def get_source(url, timeout=10, headers=None):
     h = _headers()
     if headers:
         h.update(headers)
@@ -474,6 +485,12 @@ def clean_name(name):
     return re.sub(r"^\[[^\]]+\]", "", str(name)).strip()
 
 
+def _is_ptbr(code):
+    """So PT-BR entra na biblioteca (decisao do Leonardo em 26/12/2026)."""
+    c = str(code or "").strip().lower().replace("_", "-")
+    return c in {"pt", "pt-br", "portuguese", "brazilian portuguese"} or c.startswith("pt-br-")
+
+
 def meta_from_page(url):
     """Extrai dados do titulo + temporadas de qualquer URL /detail/ ."""
     data, _ = get_source(url)
@@ -518,14 +535,15 @@ def meta_from_page(url):
     variants = []
     for d in p.get("dubbingList") or []:
         code = d.get("dubLang") or d.get("audioLanguageCode")
-        if code:
+        if code and _is_ptbr(code):
             langs.add(str(code))
         vp = d.get("websiteParam")
-        if vp and vp != param:
+        if vp and vp != param and _is_ptbr(code):
             variants.append({
                 "param": vp,
                 "host": host,
-                "label": "Áudio " + str(d.get("dubLang") or d.get("audioLanguageCode") or "original").upper(),
+                "lang": str(code).strip(),
+                "label": "Áudio " + str(code or "original").upper(),
                 "category": "movie" if str(d.get("category")) == "0" else "series",
                 "name": clean_name(d.get("name")) or clean_name(p.get("name")),
                 "cover": d.get("coverVerticalUrl") or cover,
@@ -533,7 +551,7 @@ def meta_from_page(url):
     # legendas disponiveis (pequena amostra)
     for ev in (p.get("episodeVo") or [])[:1]:
         for sub in ev.get("subtitlingList") or []:
-            if sub.get("languageAbbr"):
+            if sub.get("languageAbbr") and _is_ptbr(sub["languageAbbr"]):
                 langs.add(sub["languageAbbr"])
     return {
         "id": str(p.get("id") or "") or param.split("-")[0],
@@ -558,66 +576,126 @@ def meta_from_page(url):
     }
 
 
+def _meta_cached(url):
+    return cached("meta:" + url, 6 * 3600, lambda u=url: meta_from_page(u))
+
+
+def _fallback_item(url):
+    # Mostra pelo menos o titulo mesmo se o site falhar.
+    host = urllib.parse.urlparse(url).netloc
+    parts = [x for x in url.rstrip("/").split("/") if x]
+    slug = parts[-1] if parts and not parts[-1].isdigit() else (parts[-2] if len(parts) > 1 else "")
+    title = slug.split("-", 1)[-1].replace("-", " ").replace("_", " ").strip() or slug
+    return {
+        "id": slug.split("-")[0], "sourceUrl": url, "host": host,
+        "param": slug, "baseParam": slug.split("-")[0],
+        "title": title.title(),
+        "rawName": "", "category": "movie" if "/movie/" in url else "series",
+        "cover": "", "backdrop": "", "description": "",
+        "seasons": [], "langs": [], "currentEpisode": 1,
+        "totalEpisodes": 1, "variants": [], "unavailable": True
+    }
+
+
+def _fetch_metas_parallel(urls):
+    """Busca metadados com no maximo 6 buscas simultaneas.
+
+    Retorna {url: (meta|None, erro|None)}. A ordem de conclusao nao importa:
+    quem chama monta a saida na ordem original das URLs.
+    """
+    unique = list(dict.fromkeys(urls))
+    results = {}
+    if not unique:
+        return results
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {pool.submit(_meta_cached, u): u for u in unique}
+        for future, url in futures.items():
+            try:
+                results[url] = (future.result(), None)
+            except Exception as e:  # falha de uma fonte nao derruba as demais
+                results[url] = (None, e)
+    return results
+
+
 def expand_library():
-    """Le links.txt e inclui todas as temporadas encontradas."""
+    """Le links.txt e inclui todas as temporadas encontradas (em paralelo)."""
+    links = read_links()
+    main_keys = list(dict.fromkeys(u.rstrip("/") for u in links))
+    main_results = _fetch_metas_parallel(main_keys)
+
+    # URLs extras (temporadas/variantes) sao conhecidas apos as paginas
+    # principais; sao buscadas tambem em paralelo, sem repetir URLs.
+    extra_urls = []
+    seen_extra = set()
+    for key in main_keys:
+        m, _err = main_results.get(key, (None, None))
+        if not m:
+            continue
+        kind = 'movie' if m['category'] == 'movie' else 'drama'
+        for s in m["seasons"]:
+            sp = s["param"]
+            if not sp or sp == m["param"]:
+                continue
+            extra_url = f"https://{m['host']}/pt/detail/{kind}/{sp}/1"
+            if extra_url.rstrip("/") not in seen_extra:
+                seen_extra.add(extra_url.rstrip("/"))
+                extra_urls.append(extra_url)
+        # Versoes de audio/legenda sao titulos separados no site: entram
+        # como entradas extras para aproveitar melhor a fonte.
+        for v in m.get("variants") or []:
+            vkind = 'movie' if v['category'] == 'movie' else 'drama'
+            vurl = f"https://{v['host']}/pt/detail/{vkind}/{v['param']}"
+            if vurl.rstrip("/") not in seen_extra:
+                seen_extra.add(vurl.rstrip("/"))
+                extra_urls.append(vurl)
+    extra_results = _fetch_metas_parallel(extra_urls)
+
+    # Montagem na ordem original, com a mesma deduplicacao da versao sequencial.
     out = []
     seen = set()
-    for url in read_links():
-        try:
-            key = url.rstrip("/")
-            if key in seen:
+    for url in links:
+        key = url.rstrip("/")
+        if key in seen:
+            continue
+        seen.add(key)
+        m, err = main_results.get(key, (None, None))
+        if m is None:
+            print("erro ao ler", redact(url), redact(str(err)) if err else "",
+                  file=sys.stderr)
+            out.append(_fallback_item(url))
+            continue
+        out.append(m)
+        kind = 'movie' if m['category'] == 'movie' else 'drama'
+        # So busca temporadas extras se a pagina principal trouxer a lista.
+        for s in m["seasons"]:
+            sp = s["param"]
+            if not sp or sp == m["param"]:
                 continue
-            seen.add(key)
-            m = cached("meta:" + key, 6 * 3600, lambda u=key: meta_from_page(u))
-            out.append(m)
-            # So busca temporadas extras se a pagina principal trouxer a lista.
-            for s in m["seasons"]:
-                sp = s["param"]
-                if not sp or sp == m["param"]:
-                    continue
-                extra_url = f"https://{m['host']}/pt/detail/{'movie' if m['category']=='movie' else 'drama'}/{sp}/1"
-                if extra_url.rstrip("/") in seen:
-                    continue
-                seen.add(extra_url.rstrip("/"))
-                try:
-                    extra = cached("meta:" + extra_url, 6 * 3600,
-                                   lambda u=extra_url: meta_from_page(u))
-                    extra["parentId"] = m["id"]
-                    out.append(extra)
-                except Exception:
-                    pass
-            # Versoes de audio/legenda sao titulos separados no site: entram
-            # como entradas extras para aproveitar melhor a fonte.
-            for v in m.get("variants") or []:
-                vurl = f"https://{v['host']}/pt/detail/{'movie' if v['category']=='movie' else 'drama'}/{v['param']}"
-                if vurl.rstrip("/") in seen:
-                    continue
-                seen.add(vurl.rstrip("/"))
-                try:
-                    extra = cached("meta:" + vurl, 6 * 3600, lambda u=vurl: meta_from_page(u))
-                    extra["parentId"] = m["id"]
-                    extra["variantLabel"] = v["label"]
-                    if v["label"] not in extra["title"]:
-                        extra["title"] += " · " + v["label"]
-                    out.append(extra)
-                except Exception:
-                    pass
-        except Exception as e:
-            print("erro ao ler", redact(url), e, file=sys.stderr)
-            # fallback: mostra pelo menos o titulo mesmo se o site falhar
-            host = urllib.parse.urlparse(url).netloc
-            parts = [x for x in url.rstrip("/").split("/") if x]
-            slug = parts[-1] if parts and not parts[-1].isdigit() else (parts[-2] if len(parts) > 1 else "")
-            title = slug.split("-", 1)[-1].replace("-", " ").replace("_", " ").strip() or slug
-            out.append({
-                "id": slug.split("-")[0], "sourceUrl": url, "host": host,
-                "param": slug, "baseParam": slug.split("-")[0],
-                "title": title.title(),
-                "rawName": "", "category": "movie" if "/movie/" in url else "series",
-                "cover": "", "backdrop": "", "description": "",
-                "seasons": [], "langs": [], "currentEpisode": 1,
-                "totalEpisodes": 1, "variants": [], "unavailable": True
-            })
+            extra_url = f"https://{m['host']}/pt/detail/{kind}/{sp}/1"
+            if extra_url.rstrip("/") in seen:
+                continue
+            seen.add(extra_url.rstrip("/"))
+            extra, _err = extra_results.get(extra_url, (None, None))
+            if extra is None:
+                continue
+            extra = dict(extra)
+            extra["parentId"] = m["id"]
+            out.append(extra)
+        for v in m.get("variants") or []:
+            vkind = 'movie' if v['category'] == 'movie' else 'drama'
+            vurl = f"https://{v['host']}/pt/detail/{vkind}/{v['param']}"
+            if vurl.rstrip("/") in seen:
+                continue
+            seen.add(vurl.rstrip("/"))
+            extra, _err = extra_results.get(vurl, (None, None))
+            if extra is None:
+                continue
+            extra = dict(extra)
+            extra["parentId"] = m["id"]
+            extra["variantLabel"] = v["label"]
+            if v["label"] not in extra["title"]:
+                extra["title"] += " · " + v["label"]
+            out.append(extra)
     return out
 
 
@@ -630,6 +708,209 @@ def unique_hosts():
 def public_items(items):
     """O catálogo do navegador nao precisa da URL bruta da pagina de origem."""
     return [{k: v for k, v in item.items() if k != "sourceUrl"} for item in items]
+
+
+def _base_title(title):
+    """Titulo da obra sem sufixo de temporada nem de variante de audio."""
+    t = str(title or "").strip()
+    t = re.sub(r"\s*·\s*Áudio\s+[^\s·]+.*$", "", t, flags=re.I)
+    t = re.sub(r"\s+(?:temporada|season)\s*\d+(?:\s+part\s*\d+)?\s*$", "", t, flags=re.I)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _season_number(name):
+    m = re.search(r"(?:temporada|season|parte)\s*(\d+)", str(name or ""), re.I)
+    return int(m.group(1)) if m else None
+
+
+def _own_season_entry(item):
+    seasons = item.get("seasons") or []
+    for s in seasons:
+        if s.get("param") == item.get("param"):
+            return s
+    for s in seasons:
+        if (s.get("episodes") or 0) > 0:
+            return s
+    return seasons[0] if seasons else {}
+
+
+def _item_season_number(item):
+    entry = _own_season_entry(item)
+    number = _season_number(entry.get("name"))
+    if number:
+        return number
+    m = re.search(r"(?:temporada|season)\s*(\d+)", str(item.get("title") or ""), re.I)
+    if m:
+        return int(m.group(1))
+    return 1
+
+
+def _candidate_rank(item):
+    return (
+        1 if item.get("unavailable") else 0,
+        1 if item.get("variantLabel") else 0,
+        1 if item.get("parentId") else 0,
+        -(item.get("totalEpisodes") or 0),
+    )
+
+
+def group_library_items(items):
+    """Agrupa itens por obra: uma temporada nao e mais um card.
+
+    Series/anime: itens de todas as origens (principal, extra de temporada
+    e variante PT) com o mesmo titulo-base viram um card so, com as
+    temporadas ordenadas dentro dele. Spin-offs tem titulo-base diferente
+    e ficam separados. Duplicata de temporada vira fonte alternativa da
+    mesma temporada; duplicata de audio da mesma temporada e deduplicada
+    na escolha do item primario. Filmes nao sao agrupados por partes,
+    apenas variantes de audio duplicadas sao absorvidas pelo item principal.
+    """
+    buckets = {}
+    order = []
+    for item in items or []:
+        if item.get("category") == "movie":
+            key = ("movie", _base_title(item.get("title") or "").casefold())
+        else:
+            key = ("series", _base_title(item.get("title") or "").casefold())
+        if not key[1]:
+            key = (key[0], str(item.get("id") or len(order)))
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(item)
+
+    grouped = []
+    for key in order:
+        bucket = buckets[key]
+        if key[0] == "movie":
+            mains = [i for i in bucket if not i.get("variantLabel")]
+            chosen = sorted(mains or bucket, key=_candidate_rank)[0]
+            card = dict(chosen)
+            card["title"] = _base_title(chosen.get("title") or chosen.get("title") or "")
+            card.pop("parentId", None)
+            if len(bucket) > 1:
+                card["ids"] = [str(i.get("id")) for i in bucket if i.get("id")]
+            grouped.append(card)
+            continue
+
+        by_season = {}
+        for item in bucket:
+            by_season.setdefault(_item_season_number(item), []).append(item)
+        season_numbers = sorted(by_season)
+        seasons = []
+        for number in season_numbers:
+            candidates = sorted(by_season[number], key=_candidate_rank)
+            primary = candidates[0]
+            own = _own_season_entry(primary)
+            entry = {
+                "name": f"Temporada {number}",
+                "param": primary.get("param") or "",
+                "episodes": own.get("episodes") or primary.get("totalEpisodes") or 0,
+                "active": number == season_numbers[0],
+                "host": primary.get("host") or "",
+                "itemId": primary.get("id"),
+                "alts": [
+                    {"param": c.get("param") or "", "host": c.get("host") or "",
+                     "itemId": c.get("id")}
+                    for c in candidates[1:]
+                    if (c.get("param"), c.get("host")) != (primary.get("param"), primary.get("host"))
+                ],
+            }
+            seasons.append(entry)
+
+        representative = sorted(by_season[season_numbers[0]], key=_candidate_rank)[0]
+        card = dict(representative)
+        card["title"] = _base_title(representative.get("title") or "") or representative.get("title") or ""
+        card.pop("parentId", None)
+        card.pop("variantLabel", None)
+        card["variants"] = []
+        card["seasons"] = seasons
+        card["ids"] = [str(i.get("id")) for i in bucket if i.get("id")]
+        grouped.append(card)
+    return grouped
+
+
+def _links_fingerprint():
+    joined = "\n".join(read_links())
+    return hashlib.sha256(joined.encode("utf-8", "ignore")).hexdigest()
+
+
+def _read_library_cache():
+    """Le o ultimo catalogo salvo; None se ausente/vazio/links mudaram."""
+    try:
+        data = json.loads(storage.path(LIBRARY_CACHE_FILE).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("version") != 2 or data.get("fingerprint") != _links_fingerprint():
+        return None
+    items = data.get("items")
+    if not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items):
+        return None
+    try:
+        saved_at = float(data.get("saved_at") or 0)
+    except (TypeError, ValueError):
+        saved_at = 0.0
+    return saved_at, public_items(items)
+
+
+def _save_library_cache(items):
+    payload = {
+        "version": 2,
+        "saved_at": time.time(),
+        "fingerprint": _links_fingerprint(),
+        "items": items,
+    }
+    try:
+        storage.atomic_write_json(storage.path(LIBRARY_CACHE_FILE), payload)
+    except Exception as e:
+        print("falha ao salvar cache da biblioteca:", type(e).__name__, file=sys.stderr)
+
+
+def _fresh_library_items():
+    """Monta a biblioteca do zero e salva uma copia publica se houver item util."""
+    items = public_items(group_library_items(expand_library()))
+    if items and any(not i.get("unavailable") for i in items):
+        _save_library_cache(items)
+    return items
+
+
+def _start_library_refresh():
+    global _library_refreshing, _library_last_refresh_attempt
+    with _library_refresh_lock:
+        now = time.time()
+        if _library_refreshing or now - _library_last_refresh_attempt < 60:
+            return
+        _library_refreshing = True
+        _library_last_refresh_attempt = now
+
+    def _worker():
+        global _library_refreshing
+        try:
+            _fresh_library_items()
+        except Exception as e:
+            # Mantem o arquivo anterior intacto; loga apenas o tipo do erro.
+            print("falha ao atualizar cache da biblioteca:", type(e).__name__,
+                  file=sys.stderr)
+        finally:
+            with _library_refresh_lock:
+                _library_refreshing = False
+
+    threading.Thread(target=_worker, daemon=True, name="library-cache-refresh").start()
+
+
+def library_items():
+    """Catalogo para /api/library: cache em disco na hora, refresh em background.
+
+    Cache e somente de biblioteca (titulos/posteres/metadados). Fontes de
+    midia do play nunca sao servidas deste arquivo.
+    """
+    cached = _read_library_cache()
+    if cached is not None:
+        saved_at, items = cached
+        if time.time() - saved_at > LIBRARY_CACHE_REFRESH_TTL:
+            _start_library_refresh()
+        return items
+    return _fresh_library_items()
 
 
 def site_search(host, query):
@@ -994,7 +1275,7 @@ def serve_image(handler, raw_url, source_host=""):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LYPlay/1.2.1"
+    server_version = "LYPlay/1.3.0"
     timeout = IDLE_TIMEOUT
 
     def log_message(self, fmt, *args):
@@ -1172,7 +1453,7 @@ class Handler(BaseHTTPRequestHandler):
                 ep = max(1, min(10000, int(body.get("ep") or 1)))
                 is_movie = bool(body.get("movie"))
                 quality = str(body.get("quality") or "")[:40]
-                data = build_episode(host, param, ep, is_movie)
+                data = build_episode(host, param, ep, is_movie, fresh=True)
                 sources = data.get("sources") or []
                 if not sources:
                     raise ValueError("Nenhuma fonte de video encontrada")
@@ -1198,7 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
                 links = append_links([str(u) for u in urls[:50]])
                 payload = {
                     "ok": True, "count": len(links), "hosts": unique_hosts(),
-                    "items": public_items(expand_library()),
+                    "items": _fresh_library_items(),
                 }
                 # URLs brutas do links.txt sao exclusivas do administrador.
                 if self.admin_only(session):
@@ -1216,7 +1497,7 @@ class Handler(BaseHTTPRequestHandler):
                     text = "\n".join(str(v) for v in values[:500])
                 links = replace_links(str(text))
                 return self.json({"ok": True, "links": links,
-                                  "items": public_items(expand_library())})
+                                  "items": _fresh_library_items()})
 
             if path == "/api/reload":
                 if not auth.rate_limit("reload:" + session["sid"][:16], 30, 60):
@@ -1224,7 +1505,7 @@ class Handler(BaseHTTPRequestHandler):
                 _cache.clear()
                 _media_cache.clear()
                 sync_source_hosts()
-                return self.json({"ok": True, "items": public_items(expand_library())})
+                return self.json({"ok": True, "items": _fresh_library_items()})
 
             return self.text("404", "text/plain", 404)
         except ValueError as e:
@@ -1286,7 +1567,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json({"results": discover(query),
                                       "hosts": unique_hosts(), "query": query})
                 if path == "/api/library":
-                    return self.json({"items": public_items(expand_library())})
+                    return self.json({"items": library_items()})
                 if path == "/api/episodes":
                     p = page_meta((q.get("host") or [""])[0], (q.get("param") or [""])[0])
                     eps = []
@@ -1312,7 +1593,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.deny(400, "host/param obrigatorios")
                     ep = int((q.get("ep") or ["1"])[0])
                     is_movie = (q.get("movie") or ["0"])[0] == "1"
-                    return self.json(build_episode(host, param, ep, is_movie))
+                    return self.json(build_episode(host, param, ep, is_movie, fresh=True))
                 return self.deny(404, "Rota nao encontrada")
             if path == "/image":
                 return serve_image(self, (q.get("url") or [""])[0],

@@ -1,6 +1,6 @@
 # LYPlay
 
-**Versão v1.2.1 — edição privada (hospedagem em VPS)**
+**Versão v1.3.0 — edição privada (hospedagem local via Cloudflare Tunnel)**
 
 App web para assistir animes, séries e filmes **sem anúncio**, usando os sites do
 `links.txt` como origem dos vídeos. O player usa HLS no navegador, com **hls.js
@@ -10,6 +10,14 @@ e o FFmpeg não é necessário**.
 Diferente da versão local antiga, esta edição exige login: identidade vem somente da
 sessão (cookie HttpOnly), com perfis **administrador** e **convidado**. Progresso,
 favoritos e preferências ficam no servidor, separados por conta.
+
+## Novidades da v1.3.0
+
+- **Playback resiliente:** o `netguard` tenta os IPs resolvidos do site de origem em sequência, com timeout curto por tentativa (mantendo validação SSRF e pinning em cada salto); a biblioteca é servida de cache persistente em disco, atualizada em segundo plano e o play/cast sempre busca a fonte fresca do episódio.
+- **Biblioteca só PT-BR:** variantes de outros idiomas não são mais buscadas nem exibidas.
+- **Temporadas agrupadas:** um card por obra, com seletor T1, T2, T3… no modal abrindo na temporada do seu progresso (ou na T1) e selo com o total real de temporadas.
+- **Busca por temporada:** `Dexter T3` ou `Dexter Temporada 3` encontra o card único e abre já na temporada pedida; a busca normal pelo nome da obra continua igual.
+- **Hospedagem atual:** o projeto está no ar em https://lyplay.com.br, rodando no PC do dono e exposto por túnel nomeado da Cloudflare — sem VPS e sem porta aberta no roteador (detalhes na seção 2).
 
 ---
 
@@ -68,30 +76,26 @@ Os convidados são criados depois no painel **⚙ Administração** (somente adm
 
 ---
 
-## 2. Hospedagem privada em VPS
+## 2. Hospedagem atual: PC local + Cloudflare Tunnel
+
+O LYPlay está no ar em **https://lyplay.com.br**, rodando **no PC do dono** — sem VPS e sem porta aberta no roteador:
+
+- o app roda como serviço `lyplay.service` do systemd do usuário, com Gunicorn escutando apenas em `127.0.0.1:8000`;
+- um **túnel nomeado da Cloudflare** (`cloudflared`) conecta o domínio público ao Gunicorn em loopback;
+- o PC precisa estar ligado e com internet para o app ficar disponível.
+
+Credenciais do túnel, `.env` e dados ficam fora do Git e fora deste repositório.
 
 ### 2.1 Dependências
 
-```bash
-sudo apt update
-sudo apt install python3 python3-venv nginx
-python3 -m venv /opt/lyplay/venv
-/opt/lyplay/venv/bin/pip install -r /opt/lyplay/requirements.txt
-```
+- Python 3 e o ambiente virtual do projeto (o `requirements.txt` só adiciona **Gunicorn**; todo o resto é biblioteca padrão);
+- `cloudflared` instalado no PC (pelo gerenciador de pacotes ou binário em diretório do usuário).
 
-O `requirements.txt` só adiciona **Gunicorn**; todo o resto é biblioteca padrão.
+O login do `cloudflared` é uma autorização no navegador, na conta Cloudflare do dono — nunca compartilhe senha/token no chat nem versione os arquivos gerados em `~/.cloudflared/` (certificado e credencial do túnel).
 
 ### 2.2 Diretório de dados
 
-Tudo que é privado fica fora do código, em `/var/lib/lyplay` (configurável):
-
-```bash
-sudo mkdir -p /var/lib/lyplay/state
-sudo chown -R lyplay:lyplay /var/lib/lyplay
-sudo chmod 700 /var/lib/lyplay
-```
-
-Conteúdo:
+Tudo que é privado fica fora do código, no diretório configurado por `LYPLAY_DATA_DIR` (permissões restritas ao dono, ex.: `700`):
 
 | Arquivo | Finalidade |
 | --- | --- |
@@ -101,36 +105,34 @@ Conteúdo:
 | `cast_secret` | Segredo local que assina os tokens temporários de mídia do Chromecast |
 | `state/<usuario>.json` | Progresso, favoritos e preferências por conta |
 | `state.json` | Estado legado (migrado uma vez para `leonardo`) |
+| `library-cache.json` | Biblioteca agrupada já montada (serve `/api/library` na hora; é regenerável) |
 | `backups/` | Cópias de segurança criadas antes da migração do catálogo |
 | `import/` | (opcional) cópia temporária do `links.txt` a ser importado |
 
-Crie o admin **no servidor**, com a mesma CLI interativa:
+Crie o admin **no próprio PC**, com a CLI interativa e o mesmo diretório de dados do serviço:
 
 ```bash
-cd /opt/lyplay
-sudo -u lyplay env LYPLAY_DATA_DIR=/var/lib/lyplay /opt/lyplay/venv/bin/python server.py setup-admin
+LYPLAY_DATA_DIR=<dir-de-dados> python3 server.py setup-admin
 ```
 
-Depois coloque os links iniciais em `/var/lib/lyplay/links.txt` (um por linha)
-ou adicione pelo painel do administrador.
+Depois coloque os links iniciais em `<dir-de-dados>/links.txt` (um por linha) ou adicione pelo painel do administrador.
 
 ### 2.3 Variáveis de ambiente
 
-Copie `.env.example` e ajuste. **Não versionar o `.env`** — ele pode conter apenas
-configuração, mas mesmo assim deve ficar fora do Git.
+Copie `.env.example` e ajuste. **Não versione o `.env`** — ele pode conter apenas configuração, mas mesmo assim deve ficar fora do Git. O app não lê `.env` automaticamente: exporte as variáveis no shell ou carregue via `EnvironmentFile` do systemd (seção 2.5).
 
-Variáveis principais:
+Variáveis principais no uso atual (túnel em loopback):
 
-| Variável | Uso recomendado em VPS |
+| Variável | Uso recomendado (túnel local) |
 | --- | --- |
-| `LYPLAY_DATA_DIR` | `/var/lib/lyplay` |
-| `LYPLAY_BIND` | `127.0.0.1` (padrão seguro; Nginx na frente). Use `0.0.0.0` só para LAN/TV com firewall |
+| `LYPLAY_DATA_DIR` | diretório privado fora do código (seção 2.2) |
+| `LYPLAY_BIND` | `127.0.0.1` (o túnel conecta em loopback) |
 | `PORT` | `8000` |
-| `LYPLAY_COOKIE_SECURE` | `auto` (usa o esquema do WSGI, definido pelo proxy) ou `1` |
-| `LYPLAY_TRUSTED_PROXIES` | `127.0.0.1,::1` — IPs cujo `X-Forwarded-For` é aceito |
-| `LYPLAY_ALLOWED_ORIGINS` | `https://lyplay.seu-dominio.com` |
+| `LYPLAY_COOKIE_SECURE` | `auto` (HTTPS vem do túnel) ou `1`; `0` só para teste HTTP puro em localhost |
+| `LYPLAY_TRUSTED_PROXIES` | `127.0.0.1,::1` — IPs cujo `X-Forwarded-For` é aceito (o `cloudflared` local) |
+| `LYPLAY_ALLOWED_ORIGINS` | `https://lyplay.com.br` |
 | `LYPLAY_SESSION_TTL` | `86400` (24 h) |
-| `LYPLAY_SCRYPT_N` | `16384` (padrão; aumente se o VPS tiver memória) |
+| `LYPLAY_SCRYPT_N` | `16384` (padrão; aumente se a máquina tiver memória) |
 | `LYPLAY_SCRYPT_MAXMEM` | `67108864` (64 MB; acompanhe um `N` maior) |
 | `LYPLAY_ALLOW_HTTP` | `0` (somente HTTPS nos sites de origem) |
 | `LYPLAY_ALLOWED_HOSTS` | hosts extras permitidos no proxy de mídia |
@@ -144,156 +146,106 @@ Variáveis principais:
 
 ### 2.4 Gunicorn (WSGI)
 
-O adaptador `wsgi.py` reaproveita o servidor existente; não foi necessário reescrever
-o player nem o proxy HLS.
+O adaptador `wsgi.py` reaproveita o servidor existente; não foi necessário reescrever o player nem o proxy HLS.
 
 ```bash
-cd /opt/lyplay
-LYPLAY_DATA_DIR=/var/lib/lyplay \
+cd <pasta-do-projeto>
+LYPLAY_DATA_DIR=<dir-de-dados> \
 LYPLAY_TRUSTED_PROXIES=127.0.0.1,::1 \
-/opt/lyplay/venv/bin/gunicorn --workers 2 --threads 8 \
+<venv>/bin/gunicorn --workers 2 --threads 8 \
   --bind 127.0.0.1:8000 --forwarded-allow-ips=127.0.0.1 \
-  --access-logfile /var/log/lyplay/access.log \
-  --error-logfile /var/log/lyplay/error.log wsgi:application
+  wsgi:application
 ```
 
-`--forwarded-allow-ips` faz o Gunicorn aceitar `X-Forwarded-Proto` **somente** do Nginx.
-Sem isso, o cliente consegue forjar `https` e enganar a lógica do cookie `Secure`.
-`LYPLAY_TRUSTED_PROXIES` controla de quais IPs o `X-Forwarded-For` é aceito para
-rate limit; os demais valores são ignorados.
+`--forwarded-allow-ips` faz o Gunicorn aceitar `X-Forwarded-Proto` **somente** do proxy confiável em loopback (o túnel local). Sem isso, o cliente consegue forjar `https` e enganar a lógica do cookie `Secure`. `LYPLAY_TRUSTED_PROXIES` controla de quais IPs o `X-Forwarded-For` é aceito para rate limit; os demais valores são ignorados.
 
 Sessões em disco + `flock` permitem mais de um worker sem perder escritas.
 
-### 2.5 systemd
+### 2.5 systemd do usuário
 
-`/etc/systemd/system/lyplay.service`:
+O serviço roda no systemd **do usuário** (não precisa de root). Exemplo em `~/.config/systemd/user/lyplay.service` — ajuste os caminhos absolutos para o seu PC:
 
 ```ini
 [Unit]
-Description=LYPlay - player privado
-After=network-online.target
-Wants=network-online.target
+Description=LYPlay - servidor privado de midia (local)
+After=network.target
 
 [Service]
 Type=simple
-User=lyplay
-Group=lyplay
-WorkingDirectory=/opt/lyplay
-Environment=LYPLAY_DATA_DIR=/var/lib/lyplay
-Environment=LYPLAY_BIND=127.0.0.1
-Environment=LYPLAY_TRUSTED_PROXIES=127.0.0.1,::1
-Environment=LYPLAY_COOKIE_SECURE=auto
-Environment=LYPLAY_ALLOWED_ORIGINS=https://lyplay.seu-dominio.com
-ExecStart=/opt/lyplay/venv/bin/gunicorn --workers 2 --threads 8 --bind 127.0.0.1:8000 --forwarded-allow-ips=127.0.0.1 wsgi:application
+WorkingDirectory=<pasta-do-projeto>
+EnvironmentFile=<pasta-do-projeto>/.env
+ExecStart=<venv>/bin/gunicorn --workers 2 --threads 8 --bind 127.0.0.1:8000 --forwarded-allow-ips=127.0.0.1 wsgi:application
 Restart=on-failure
-RestartSec=3
+RestartSec=5
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=strict
-ReadWritePaths=/var/lib/lyplay /var/log/lyplay
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
 ```
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now lyplay
-sudo journalctl -u lyplay -f
+systemctl --user daemon-reload
+systemctl --user enable --now lyplay
+systemctl --user status lyplay
+journalctl --user -u lyplay -f
 ```
 
-### 2.6 Nginx + HTTPS
+Para os serviços subirem na inicialização antes do login, habilite o *linger* uma vez: `loginctl enable-linger $USER`.
 
-```nginx
-server {
-    listen 80;
-    server_name lyplay.seu-dominio.com;
-    return 301 https://$host$request_uri;
-}
+### 2.6 Túnel nomeado da Cloudflare
 
-server {
-    listen 443 ssl http2;
-    server_name lyplay.seu-dominio.com;
+1. O domínio precisa estar ativo na Cloudflare (nameservers do registrador apontando para a Cloudflare).
+2. Faça login uma vez, autorizando a sua conta no navegador:
+   ```bash
+   cloudflared tunnel login
+   ```
+3. Crie o túnel nomeado e a config local (os arquivos de credencial ficam em `~/.cloudflared/`, fora do Git, com permissões restritas). Exemplo de config:
+   ```yaml
+   tunnel: <id-do-tunel>
+   credentials-file: <arquivo-de-credencial-do-tunel>
+   protocol: http2
+   ingress:
+     - hostname: lyplay.com.br
+       service: http://127.0.0.1:8000
+     - service: http_status:404
+   ```
+4. Crie a rota DNS do hostname para o túnel (`cloudflared tunnel route dns <nome-do-tunel> lyplay.com.br`).
+5. Publique o túnel com um serviço do systemd do usuário, por exemplo `cloudflared-lyplay.service` com `ExecStart=<cloudflared> tunnel --config <config.yml> run <nome-do-tunel>`, `Restart=on-failure` e habilitado; com o *linger* ativo (2.5), ele volta sozinho a cada boot.
 
-    ssl_certificate     /etc/letsencrypt/live/lyplay.seu-dominio.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/lyplay.seu-dominio.com/privkey.pem;
-
-    client_max_body_size 2m;
-
-    location / {
-        proxy_pass http://127.0.0.1:8000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_http_version 1.1;
-        proxy_read_timeout 300s;   # segmentos HLS podem demorar
-    }
-}
-```
-
-Use Certbot para o certificado. O `Host` enviado ao Gunicorn deve ser o mesmo domínio
-permitido em `LYPLAY_ALLOWED_ORIGINS`.
+Não é preciso abrir porta no roteador nem usar Nginx/Certbot nesta implantação: o túnel faz conexões de saída para a Cloudflare e termina o HTTPS no domínio. O túnel rápido (`trycloudflare.com`) serve só para testes temporários — a URL muda a cada reinício e não deve ser usado como endereço permanente.
 
 ### 2.7 Migração segura do catálogo (links.txt)
 
-O `links.txt` atual do computador **não entra no pacote nem no Git**. Na primeira
-implantação, coloque uma cópia em local legível pelo usuário do serviço e rode a
-migração **antes** de iniciar o Gunicorn:
+O `links.txt` atual do computador **não entra no pacote nem no Git**. Na primeira implantação, coloque uma cópia em local legível pelo usuário do serviço e rode a migração **antes** de iniciar o Gunicorn:
 
 ```bash
-sudo install -d -o lyplay -g lyplay -m 700 /var/lib/lyplay/import
-sudo install -o lyplay -g lyplay -m 600 /caminho/privado/links.txt /var/lib/lyplay/import/links.txt
-sudo -u lyplay env LYPLAY_DATA_DIR=/var/lib/lyplay \
-  /opt/lyplay/venv/bin/python /opt/lyplay/server.py \
-  migrate-links --from /var/lib/lyplay/import/links.txt
+install -d -m 700 <dir-de-dados>/import
+install -m 600 /caminho/privado/links.txt <dir-de-dados>/import/links.txt
+LYPLAY_DATA_DIR=<dir-de-dados> python3 <pasta-do-projeto>/server.py migrate-links --from <dir-de-dados>/import/links.txt
 ```
 
 Regras garantidas pelo comando:
 
-- **nunca sobrescreve** `/var/lib/lyplay/links.txt` se ele já existir;
+- **nunca sobrescreve** `<dir-de-dados>/links.txt` se ele já existir;
 - **nunca cria** arquivo vazio — se a origem não existir, falha sem alterar nada;
-- gera backup da origem em `/var/lib/lyplay/backups/` antes de copiar;
-- copia **byte a byte**: sem deduplicar, reordenar, normalizar quebras de linha
-  ou alterar qualquer link;
+- gera backup da origem em `<dir-de-dados>/backups/` antes de copiar;
+- copia **byte a byte**: sem deduplicar, reordenar, normalizar quebras de linha ou alterar qualquer link;
 - verifica a integridade da cópia antes de concluir;
 - não imprime o conteúdo dos links (apenas contagem de entradas e caminhos).
 
-Também é possível definir `LYPLAY_LINKS_SOURCE` no ambiente em vez de `--from`.
-Se o destino já existir, o comando apenas informa que nada foi alterado — para
-substituir o catálogo, faça isso manualmente, com backup e autorização.
+Também é possível definir `LYPLAY_LINKS_SOURCE` no ambiente em vez de `--from`. Se o destino já existir, o comando apenas informa que nada foi alterado — para substituir o catálogo, faça isso manualmente, com backup e autorização.
 
-### 2.8 Firewall recomendado (VPS)
+### 2.8 Rede, portas e manutenção
 
-O LYPlay **não altera o firewall**. As regras abaixo são apenas documentação para
-uma VPS; aplique-as conscientemente quando a implantação estiver pronta:
+- Mantenha `LYPLAY_BIND=127.0.0.1` e o Gunicorn em `--bind 127.0.0.1:8000`: a porta 8000 não precisa (e não deve) ser aberta no roteador. O acesso remoto passa pelo túnel nomeado, não diretamente pelo servidor Python.
+- Para acesso de TV/celular na **mesma LAN**, use o bind explícito da seção 1 e restrinja a porta 8000 ao firewall local. Nunca encaminhe a 8000 para a internet.
+- Não há Nginx nem página de manutenção nesta implantação: para manutenção, pare os serviços do usuário (`systemctl --user stop lyplay cloudflared-lyplay`) e volte a ligá-los depois; enquanto estiverem parados, a Cloudflare mostra a própria página de erro. O arquivo `maintenance.html` continua no repositório para implantações que usem Nginx.
 
-```bash
-sudo ufw default deny incoming
-sudo ufw default allow outgoing
-sudo ufw allow 22/tcp        # SSH (ajuste a porta se necessário)
-sudo ufw allow 80/tcp        # redirecionamento HTTP -> HTTPS
-sudo ufw allow 443/tcp       # Nginx/HTTPS
-sudo ufw enable
-```
+### 2.9 Caches
 
-Com Nginx na frente, mantenha `LYPLAY_BIND=127.0.0.1` e o Gunicorn em
-`--bind 127.0.0.1:8000`. A porta 8000 fica fechada para a rede pelo `deny incoming`
-padrão; não é necessário criar uma regra de `allow` para ela.
-
-Para acesso de TV/celular na **mesma LAN**, abra a 8000 somente para a sub-rede
-local (sem criar uma regra global de `deny` que poderia conflitar com esta):
-
-```bash
-sudo ufw allow from 192.168.0.0/16 to any port 8000 proto tcp
-```
-
-Nunca faça port-forward da 8000 no roteador. O acesso remoto deve passar pelo
-Nginx com HTTPS, e não diretamente pelo servidor Python.
-
-### 2.9 Caches com orçamento de memória
-
-O `server.py` mantém caches separados por finalidade. Cada um tem um teto
-aproximado em bytes, política LRU e TTL por entrada:
+O `server.py` mantém caches em memória separados por finalidade. Cada um tem um teto aproximado em bytes, política LRU e TTL por entrada:
 
 | Cache | Conteúdo | Padrão |
 | --- | --- | ---: |
@@ -302,70 +254,13 @@ aproximado em bytes, política LRU e TTL por entrada:
 | Imagens | capas e pôsteres | 64 MiB |
 | Playlists | mapa segmento → playlist (renovação de token `hdntl`) | 16 MiB |
 
-A contabilização é uma **estimativa consistente**, não a memória real do processo:
-bytes/strings usam o conteúdo, estruturas simples são somadas até a profundidade 4
-e cada entrada tem um overhead fixo. Entradas maiores que metade do orçamento do
-cache são servidas, mas não ficam armazenadas.
+A contabilização é uma **estimativa consistente**, não a memória real do processo: bytes/strings usam o conteúdo, estruturas simples são somadas até a profundidade 4 e cada entrada tem um overhead fixo. Entradas maiores que metade do orçamento do cache são servidas, mas não ficam armazenadas.
 
-Ajuste os valores no systemd/ambiente conforme a RAM da VPS. Valores inválidos ou
-menores que 1 KiB voltam ao padrão. Reduzir o orçamento não quebra a reprodução:
-o dado é buscado de novo na origem, e o cache nunca guarda credenciais nem URLs
-completas em logs.
+Além desses, a **biblioteca agrupada** (títulos/metadados) tem cache persistente em `<dir-de-dados>/library-cache.json`: `/api/library` responde dele na hora e a atualização acontece em segundo plano quando ele fica velho; se a atualização falhar, a última biblioteca boa é mantida. Esse cache nunca guarda fontes de mídia — o play e o cast sempre buscam o episódio frescos na origem.
 
-> **Atenção:** os orçamentos valem **por processo**. Com
-> `gunicorn --workers 2` o limite teórico dos caches dobra (até ~480 MiB no total).
-> Se a VPS tiver pouca RAM, use um worker ou reduza as variáveis acima.
+Ajuste os valores no ambiente conforme a RAM da máquina. Valores inválidos ou menores que 1 KiB voltam ao padrão. Reduzir o orçamento não quebra a reprodução: o dado é buscado de novo na origem, e o cache nunca guarda credenciais nem URLs completas em logs.
 
-### 2.10 Manutenção personalizada (Nginx)
-
-O Nginx serve uma página estática própria quando o Gunicorn está fora ou quando
-a manutenção é ativada manualmente. Ela não depende do Python, do banco de dados
-nem de autenticação.
-
-Arquivos:
-
-- `maintenance.html` no repositório (HTML único, CSS inline e logo em base64).
-- `/var/www/lyplay-maintenance/maintenance.html` na VPS.
-- `/etc/nginx/lyplay-maintenance-enabled` — arquivo de controle; enquanto existir,
-  o Nginx responde `503` com a página personalizada.
-
-Ativar manutenção programada:
-
-```bash
-sudo touch /etc/nginx/lyplay-maintenance-enabled
-```
-
-Desativar:
-
-```bash
-sudo rm -f /etc/nginx/lyplay-maintenance-enabled
-```
-
-Não é preciso recarregar o Nginx: a existência do arquivo é verificada por
-requisição. Somente root/sudo cria ou remove o arquivo — nenhum visitante ou
-convidado consegue alternar o estado.
-
-Procedimento seguro de atualização:
-
-```bash
-ssh lyplay-vps
-cd /home/lyplayadmin/lyplay
-
-sudo touch /etc/nginx/lyplay-maintenance-enabled
-git pull --ff-only
-[ -n "$(git diff --name-only HEAD@{1} HEAD -- requirements.txt)" ] && \
-  .venv/bin/pip install -r requirements.txt
-sudo install -m 644 maintenance.html /var/www/lyplay-maintenance/maintenance.html
-sudo systemctl restart lyplay
-sleep 2
-curl -fsS http://127.0.0.1:8000/ >/dev/null
-sudo nginx -t && sudo systemctl reload nginx
-sudo rm -f /etc/nginx/lyplay-maintenance-enabled
-```
-
-O bloco do Nginx mantém intactos HTTPS/Certbot, o redirect 80 → 443, o proxy
-reverso, os cabeçalhos `X-Forwarded-*`, `proxy_buffering off` e os timeouts de
-3600s. Erros `502`, `503` e `504` passam a usar a página personalizada.
+> **Atenção:** os orçamentos em memória valem **por processo**. Com `gunicorn --workers 2` o limite teórico dobra (até ~480 MiB no total). Se a máquina tiver pouca RAM, use um worker ou reduza as variáveis acima.
 
 ---
 
@@ -388,7 +283,8 @@ reverso, os cabeçalhos `X-Forwarded-*`, `proxy_buffering off` e os timeouts de
 ### Abas e player
 
 - **Início**, **Animes**, **Séries**, **Filmes**, **Favoritos**, **Explorar**.
-- **🇧🇷 PT** filtra áudio dublado em português; preferência salva no aparelho.
+- Séries/animes aparecem como **um card por obra**: o modal tem seletor T1, T2, T3… que troca a lista de episódios na hora, abre na temporada do seu progresso (ou na T1) e a busca aceita o nome da obra com a temporada (ex.: `Dexter T3`).
+- **🇧🇷 PT** filtra áudio dublado em português; preferência salva no aparelho. Na v1.3.0 a biblioteca já vem só com PT-BR, então o filtro é redundante, mas continua disponível.
 - **📱 Celular / 🖥 Desktop** alterna o layout e salva a escolha neste navegador.
 - Player HLS com qualidades, legendas, ⏮/⏭, próximo automático, tela cheia e atalhos
   (Espaço, ←/→, N, P, F, Esc).
@@ -397,8 +293,9 @@ reverso, os cabeçalhos `X-Forwarded-*`, `proxy_buffering off` e os timeouts de
   para Chromium 53+ (TVs LG 2018/2019) e o player usa **hls.js** local
   (`static/hls.min.js`, Apache-2.0) quando o aparelho não toca `.m3u8` direto no
   `<video>`. O proxy `/media` também aceita `Range`, necessário para TVs e para
-  adiantar/voltar. Ao editar `static/app.js`, regenere a versão antiga com:
+  adiantar/voltar. **Manutenção do front:** até haver Node/esbuild disponível, o `static/app.compat.js` é editado à mão no mesmo estilo transpilado (sem sintaxe nova); quando houver Node, regenere a versão antiga com:
   `npx esbuild static/app.js --target=chrome53 --outfile=static/app.compat.js`.
+  Ao mudar qualquer JS, bumpe também a versão dos scripts no `static/index.html` (`?v=...`): a Cloudflare pode manter `app.js`/`app.compat.js` em cache por horas e uma aba já aberta não pega o front novo sem recarregar.
 - “Continuar assistindo” sincroniza o minuto exato entre aparelhos da mesma conta.
 
 ### Transmitir para Chromecast
@@ -419,8 +316,8 @@ reverso, os cabeçalhos `X-Forwarded-*`, `proxy_buffering off` e os timeouts de
   precisa ser compatível (H.264/AAC é o caso mais seguro; HEVC/H.265 e áudio AC-3
   podem falhar); legendas e troca automática de episódio não são transmitidas; ao
   trocar de episódio ou fechar o player a sessão de Cast é encerrada.
-- TVs antigas que usam `static/app.compat.js` continuam com o player normal, mas
-  sem o botão de Cast (a versão compatível não é regenerada automaticamente).
+- TVs/navegadores antigos que usam `static/app.compat.js` continuam com o player normal, mas
+  sem o botão de Cast (a versão compatível é mantida à mão e não inclui o Cast).
 
 ### Layout e dispositivos
 
@@ -444,6 +341,7 @@ automático. Nada disso é enviado ao servidor nem misturado com a conta.
   hash fictício, limites por IP e bloqueio temporário após falhas.
 - **SSRF**: allowlist de hosts dos links + hosts aprendidos nas páginas; bloqueio de
   loopback, privados, link-local, metadados, redirecionamentos e portas fora 80/443.
+  Em cada salto, as tentativas fixam um IP já validado (pinning de Host/SNI) e usam timeout curto por tentativa.
 - **XSS/path traversal**: escape no frontend e validação de caminho estático no backend.
 - **Rate limit** em login, API, estado, reload, mídia e imagens.
 - **CORS**: as APIs continuam restritas à mesma origem; somente `/media` responde
@@ -459,16 +357,15 @@ automático. Nada disso é enviado ao servidor nem misturado com a conta.
 ## 5. Backup e restore
 
 ```bash
-# backup (pare o servico ou use flock; o app ja escreve de forma atomica)
-sudo tar -czf /root/lyplay-$(date +%F).tar.gz \
-  -C /var/lib/lyplay links.txt users.json sessions.json cast_secret state state.json \
-  backups import 2>/dev/null || true
+# backup (pare o servico do usuario ou use flock; o app ja escreve de forma atomica)
+tar -czf ~/lyplay-$(date +%F).tar.gz \
+  -C <LYPLAY_DATA_DIR> links.txt users.json sessions.json cast_secret state state.json \
+  backups import library-cache.json 2>/dev/null || true
 
 # restore
-sudo systemctl stop lyplay
-sudo tar -xzf /root/lyplay-AAAA-MM-DD.tar.gz -C /var/lib/lyplay
-sudo chown -R lyplay:lyplay /var/lib/lyplay
-sudo systemctl start lyplay
+systemctl --user stop lyplay
+tar -xzf ~/lyplay-AAAA-MM-DD.tar.gz -C <LYPLAY_DATA_DIR>
+systemctl --user start lyplay
 ```
 
 Guarde o backup em local seguro: ele contém contas e histórico.
@@ -505,5 +402,5 @@ preservados. O progresso antigo de `state.json` é migrado uma única vez para a
 painel admin e importe/adequa o estado se quiser.
 
 `links.txt` foi removido do Git e dos pacotes, mas o histórico existente não foi reescrito.
-A migração para a VPS usa **sempre o arquivo local atual** (`--from`), nunca a
+A migração do catálogo usa **sempre o arquivo local atual** (`--from`), nunca a
 versão antiga do Git; nada é buscado do repositório.
