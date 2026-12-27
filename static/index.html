@@ -246,7 +246,7 @@
   (function () {
     var legacy = false;
     try { new Function('return async function(){};'); } catch (e) { legacy = true; }
-    document.write('<script src="' + (legacy ? '/app.compat.js' : '/app.js') + '"><\/script>');
+    document.write('<script src="' + (legacy ? '/app.compat.js?v=20261227-busca' : '/app.js?v=20261227-busca') + '"><\/script>');
   })();
   </script>
 </body>

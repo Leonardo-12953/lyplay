@@ -170,6 +170,42 @@ function titleOf(item) {
 function seasonOf(item, sp) {
   return (item.seasons || []).find((s) => s.param === sp);
 }
+function normalizeSearchText(value) {
+  return String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+function searchSeasonQuery(query) {
+  var text = normalizeSearchText(query);
+  var m = text.match(/^(.*?)\s*(?:temporada|temp|season)\s*(\d+)\s*$/);
+  if (!m) m = text.match(/^(.*?)\s*t\s*(\d+)\s*$/);
+  if (!m || !m[1].trim()) return null;
+  return { base: m[1].trim(), number: parseInt(m[2], 10) };
+}
+function seasonByNumber(item, number) {
+  return (item.seasons || []).find((s) => {
+    var m = String(s.name || "").match(/\d+/);
+    return m && parseInt(m[0], 10) === number;
+  }) || null;
+}
+function findLibraryItem(id) {
+  if (!id) return null;
+  return library.find((i) => i.id === id || i.parentId === id || (i.ids && i.ids.indexOf(id) >= 0)) || null;
+}
+function seasonCountText(item) {
+  var n = (item.seasons || []).filter((s) => s.episodes > 0).length || 1;
+  return n + " temporada" + (n > 1 ? "s" : "");
+}
+function seasonShortLabel(s, idx) {
+  var m = String(s.name || "").match(/\d+/);
+  return "T" + (m ? m[0] : idx + 1);
+}
+function itemSearchText(item) {
+  var parts = [titleOf(item), item.rawName || "", (item.langs || []).join(" "), item.description || ""];
+  (item.seasons || []).forEach((s) => {
+    parts.push(titleOf(item) + " " + (s.name || ""));
+    parts.push(s.name || "");
+  });
+  return normalizeSearchText(parts.join(" "));
+}
 function api(_0) {
   return __async(this, arguments, function* (path, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
@@ -229,7 +265,7 @@ function renderContinue() {
   const sec = $("#continue");
   $("#continueSection").classList.toggle("hide", !entries.length);
   sec.innerHTML = entries.map(([key, p]) => {
-    const item = library.find((i) => i.id === p.itemId || i.id === p.parentId);
+    const item = findLibraryItem(p.itemId) || findLibraryItem(p.parentId);
     if (!item) return "";
     const done = Math.min(100, Math.round(p.time / p.duration * 100));
     const epLabel = item.category === "movie" ? "Filme" : `Ep ${p.ep}`;
@@ -300,12 +336,18 @@ function renderGrid() {
     if (ui.tab === "movies") items = items.filter((i) => i.category === "movie");
     if (ui.tab === "favorites") items = items.filter((i) => favs.includes(i.id));
     if (filterPt) items = items.filter(hasPtAudio);
-    const q = ui.query.trim().toLowerCase();
-    if (q) items = items.filter((i) => (titleOf(i) + " " + (i.langs || []).join(" ") + " " + (i.description || "")).toLowerCase().includes(q));
+    const q = normalizeSearchText(ui.query.trim());
+    const wantedSeason = searchSeasonQuery(ui.query);
+    if (q) items = items.filter((i) => {
+      if (itemSearchText(i).includes(q)) return true;
+      return wantedSeason && itemSearchText(i).includes(wantedSeason.base) && !!seasonByNumber(i, wantedSeason.number);
+    });
     $("#resultCount").textContent = `${items.length} t\xEDtulo${items.length === 1 ? "" : "s"}` + (filterPt ? " \xB7 s\xF3 \xE1udio PT" : "");
     $("#grid").innerHTML = items.map((item) => {
       const p = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
-      return `<article class="card" onclick="openDetail('${js(item.id)}')">
+      const wantedEntry = wantedSeason ? seasonByNumber(item, wantedSeason.number) : null;
+      const wantedParam = wantedEntry ? wantedEntry.param : "";
+      return `<article class="card" onclick="openDetail('${js(item.id)}'${wantedParam ? `,'${js(wantedParam)}'` : ''})">
       <div class="poster">
         ${posterHtml(item)}
         <span class="badge">${item.category === "movie" ? "FILME" : item.anime ? "ANIME" : "S\xC9RIE"}</span>
@@ -314,7 +356,7 @@ function renderGrid() {
         ${p && p.duration ? `<div class="cardbar"><i style="width:${Math.min(100, Math.round(p.time / p.duration * 100))}%"></i></div>` : ""}
       </div>
       <h3>${esc(titleOf(item))}</h3>
-      <p>${item.unavailable ? "Site indispon\xEDvel" : item.category === "movie" ? "Filme" : ((item.seasons || []).filter((s) => s.episodes).length || 1) + " temporada(s)"} \xB7 ${esc((item.host || "").split(".")[1] || "servidor")}</p>
+      <p>${item.unavailable ? "Site indispon\xEDvel" : item.category === "movie" ? "Filme" : seasonCountText(item)} \xB7 ${esc((item.host || "").split(".")[1] || "servidor")}</p>
     </article>`;
     }).join("") || `<div class="empty">Nada encontrado. Tente outra busca ou adicione links em <code>links.txt</code>.</div>`;
   });
@@ -362,7 +404,10 @@ function openSiteSearch(host) {
   window.open("https://" + host + "/pt/search?keyword=" + encodeURIComponent(ui.query.trim()), "_blank");
 }
 function openLibraryByParam(param, host) {
-  const item = library.find((i) => i.param === param && i.host === host);
+  const item = library.find((i) => {
+    if (i.param === param && i.host === host) return true;
+    return (i.seasons || []).some((s) => (s.param === param && ((s.host || i.host) === host)) || (s.alts || []).some((a) => a.param === param && ((a.host || s.host || i.host) === host)));
+  });
   if (item) openDetail(item.id);
 }
 function addPendingLink() {
@@ -657,7 +702,8 @@ function quickAddLink() {
 }
 function allProgressFor(item) {
   const ps = Object.keys(appState.progress).map((key) => appState.progress[key]);
-  return ps.filter((p) => p.itemId === item.id || p.parentId === item.id);
+  const ids = item.ids && item.ids.length ? item.ids : [item.id];
+  return ps.filter((p) => p.itemId === item.id || p.parentId === item.id || ids.indexOf(p.itemId) >= 0 || ids.indexOf(p.parentId) >= 0);
 }
 function toggleFav(id) {
   const favs = [...appState.favorites];
@@ -687,19 +733,21 @@ function updateNav() {
 }
 let detailItem = null;
 let currentDetailId = null;
-function openDetail(id) {
+function openDetail(id, preferredParam) {
   return __async(this, null, function* () {
     yield loadState();
-    const item = library.find((i) => i.id === id || i.parentId === id);
+    const item = findLibraryItem(id);
     if (!item) return;
     detailItem = item;
     currentDetailId = item.id;
     const seasons = item.seasons && item.seasons.length ? item.seasons.filter((s) => s.episodes > 0) : [];
     const usable = seasons.length ? seasons : [{ param: item.param, name: "Temporada 1", episodes: item.totalEpisodes || 1, active: true }];
     const favs = appState.favorites;
-    const resume = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
+    const resumeAll = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
+    const hasPreferred = preferredParam && usable.some((s) => s.param === preferredParam);
+    const resume = hasPreferred ? (resumeAll && resumeAll.seasonParam === preferredParam ? resumeAll : null) : resumeAll;
     const resumeEp = resume && resume.ep || 1;
-    const resumeParam = resume && resume.seasonParam || usable[0].param;
+    const resumeParam = hasPreferred ? preferredParam : (resume && resume.seasonParam || usable[0].param);
     $("#detailBody").innerHTML = `
     <div class="detail-hero" style="--bg:url('${esc(imgUrl(item.backdrop || item.cover || "", item.host))}')">
       <div class="detail-poster">${posterHtml(item)}</div>
@@ -715,7 +763,7 @@ function openDetail(id) {
       </div>
     </div>
     <div class="season-tabs">
-      ${item.category === "movie" ? "" : usable.map((s) => `<button class="st ${s.param === resumeParam ? "active" : ""}" onclick="loadEpisodes('${js(item.id)}','${js(s.param)}',this)">${esc(s.name)}</button>`).join("")}
+      ${item.category === "movie" || usable.length < 2 ? "" : usable.map((s, idx) => `<button class="st ${s.param === resumeParam ? "active" : ""}" title="${esc(s.name)}" onclick="loadEpisodes('${js(item.id)}','${js(s.param)}',this)">${esc(seasonShortLabel(s, idx))}</button>`).join("")}
     </div>
     <div class="episodes" id="episodeList"><div class="muted">Carregando epis\xF3dios\u2026</div></div>`;
     $("#detail").classList.add("open");
@@ -731,7 +779,7 @@ function closeDetail() {
 }
 function loadEpisodes(id, sp, btn) {
   return __async(this, null, function* () {
-    const item = library.find((i) => i.id === id || i.parentId === id);
+    const item = findLibraryItem(id);
     ui.seasonParam = sp;
     if (btn) {
       $$(".st").forEach((b) => b.classList.remove("active"));
@@ -740,8 +788,9 @@ function loadEpisodes(id, sp, btn) {
     const list = $("#episodeList");
     list.innerHTML = '<div class="muted">Carregando epis\xF3dios\u2026</div>';
     try {
-      const data = yield api(`/api/episodes?host=${encodeURIComponent(item.host)}&param=${encodeURIComponent(sp)}`);
       const season = (item.seasons || []).find((x) => x.param === sp);
+      const seasonHost = season && season.host || item.host;
+      const data = yield api(`/api/episodes?host=${encodeURIComponent(seasonHost)}&param=${encodeURIComponent(sp)}`);
       const count = season && season.episodes || item.totalEpisodes || 1;
       const shown = data.episodes.length ? data.episodes : Array.from({ length: Math.min(count, 500) }, (_, i) => ({ number: i + 1, title: item.category === "movie" ? "Filme completo" : "Epis\xF3dio " + (i + 1) }));
       list.innerHTML = shown.map((e) => {
@@ -800,7 +849,7 @@ function attachStream(v, url) {
 function play(id, ep, sp) {
   return __async(this, null, function* () {
     yield loadState();
-    const item = library.find((i) => i.id === id || i.parentId === id);
+    const item = findLibraryItem(id);
     if (!item) return;
     if (state.player && $("#player").classList.contains("open")) {
       state.player.pause();
@@ -814,13 +863,14 @@ function play(id, ep, sp) {
     $("#videoWrap").innerHTML = `<div class="loader">Carregando epis\xF3dio ${ep}\u2026</div>`;
     $("#playerTitle").textContent = titleOf(item) + (item.category === "movie" ? "" : ` \u2022 Ep ${ep}`);
     const seasonInfo = seasonOf(item, sp);
-    $("#playerSub").textContent = (seasonInfo && seasonInfo.name || "") + " \xB7 " + item.host;
+    const playHost = seasonInfo && seasonInfo.host || item.host;
+    $("#playerSub").textContent = (seasonInfo && seasonInfo.name || "") + " \xB7 " + playHost;
     state.item = item;
     state.ep = ep;
     state.seasonParam = sp;
     try {
       const isMovie = item.category === "movie" ? "&movie=1" : "";
-      const data = yield api(`/api/play?host=${encodeURIComponent(item.host)}&param=${encodeURIComponent(sp)}&ep=${ep}${isMovie}`);
+      const data = yield api(`/api/play?host=${encodeURIComponent(playHost)}&param=${encodeURIComponent(sp)}&ep=${ep}${isMovie}`);
       if (!data.sources || !data.sources.length) throw new Error("Nenhuma fonte de v\xEDdeo encontrada");
       state.sources = data.sources;
       state.subtitles = data.subtitles || [];
@@ -828,7 +878,7 @@ function play(id, ep, sp) {
       if (!state.subtitle && state.subtitles.some((s) => s.lang === "pt")) {
         state.subtitle = state.subtitles.find((s) => s.lang === "pt").label;
       }
-      const epsData = yield api(`/api/episodes?host=${encodeURIComponent(item.host)}&param=${encodeURIComponent(sp)}`).catch(() => ({ episodes: [] }));
+      const epsData = yield api(`/api/episodes?host=${encodeURIComponent(playHost)}&param=${encodeURIComponent(sp)}`).catch(() => ({ episodes: [] }));
       const seasonData = (item.seasons || []).find((s) => s.param === sp);
       let count = seasonData && seasonData.episodes || item.totalEpisodes || 1;
       if (isMovie) count = 1;
