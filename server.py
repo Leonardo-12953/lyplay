@@ -1275,7 +1275,7 @@ def serve_image(handler, raw_url, source_host=""):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LYPlay/1.2.1"
+    server_version = "LYPlay/1.3.0"
     timeout = IDLE_TIMEOUT
 
     def log_message(self, fmt, *args):

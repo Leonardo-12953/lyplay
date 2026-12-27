@@ -1,6 +1,6 @@
 # LYPlay
 
-**Versão v1.2.1 — edição privada (hospedagem em VPS)**
+**Versão v1.3.0 — edição privada (hospedagem local via Cloudflare Tunnel)**
 
 App web para assistir animes, séries e filmes **sem anúncio**, usando os sites do
 `links.txt` como origem dos vídeos. O player usa HLS no navegador, com **hls.js
