@@ -15,7 +15,9 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -131,7 +133,8 @@ class LYPlayTests(unittest.TestCase):
         cls.addClassCleanup(shutil.rmtree, TMP, True)
 
     def setUp(self):
-        for name in ("links.txt", "users.json", "sessions.json", "state.json", ".lyplay.lock"):
+        for name in ("links.txt", "users.json", "sessions.json", "state.json",
+                     ".lyplay.lock", "library-cache.json"):
             (DATA / name).unlink(missing_ok=True)
         auth.create_user("leonardo", "Leonardo", ADMIN_PASS, "admin")
         if (DATA / "state").exists():
@@ -143,6 +146,9 @@ class LYPlayTests(unittest.TestCase):
         server._image_cache.clear()
         server._link_mtime = 0
         server._links_cache = []
+        server._library_refreshing = False
+        server._library_last_refresh_attempt = 0.0
+        self._real_expand_library = server.expand_library
         netguard._learned_hosts.clear()
         netguard._dns_cache.clear()
         # expand_library() normalmente faz requisicoes aos sites: nos testes
@@ -272,6 +278,199 @@ class LYPlayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotIn("sourceUrl", data["items"][0])
         self.assertEqual(data["items"][0]["host"], "site.teste")
+
+    def test_biblioteca_cache_em_disco_e_invalidado_pelos_links(self):
+        g = self.guest()
+        item1 = {"id": "1", "title": "Primeiro", "host": "site.teste",
+                 "sourceUrl": LINK1, "seasons": [], "variants": []}
+        item2 = {"id": "2", "title": "Segundo", "host": "site.teste",
+                 "sourceUrl": LINK2, "seasons": [], "variants": []}
+        with patch.object(server, "expand_library", return_value=[item1]):
+            status, _, data = g.request("GET", "/api/library")
+        self.assertEqual((status, data["items"][0]["title"]), (200, "Primeiro"))
+        self.assertTrue((DATA / "library-cache.json").exists())
+        # Mesmo links.txt: serve do disco sem re-expandir.
+        with patch.object(server, "expand_library", return_value=[item2]) as mock_expand:
+            status, _, data = g.request("GET", "/api/library")
+        self.assertEqual(data["items"][0]["title"], "Primeiro")
+        mock_expand.assert_not_called()
+        # Links mudaram: fingerprint diferente forca remontagem.
+        (DATA / "links.txt").write_text(LINK2 + "\n", encoding="utf-8")
+        server._link_mtime = 0
+        with patch.object(server, "expand_library", return_value=[item2]):
+            status, _, data = g.request("GET", "/api/library")
+        self.assertEqual(data["items"][0]["title"], "Segundo")
+
+    def test_expand_library_paralela_preserva_ordem_e_fallback(self):
+        def fake_meta(url):
+            if url == LINK2:
+                raise urllib.error.URLError(TimeoutError("timed out"))
+            time.sleep(0.05)
+            return {"id": "1", "param": "serie-1", "host": "site.teste",
+                    "category": "series", "title": "Primeiro", "sourceUrl": url,
+                    "seasons": [], "variants": []}
+
+        with patch.object(server, "expand_library", wraps=self._real_expand_library), \
+             patch.object(server, "read_links", return_value=[LINK1, LINK2]), \
+             patch.object(server, "meta_from_page", side_effect=fake_meta):
+            items = server.expand_library()
+        self.assertEqual([i["id"] for i in items], ["1", "serie"])
+        self.assertTrue(items[1].get("unavailable"))
+
+    def test_meta_from_page_filtra_variantes_para_ptbr(self):
+        page = {"props": {"pageProps": {
+            "id": "9", "websiteParam": "serie-en", "name": "Titulo Teste",
+            "category": "1", "coverVerticalUrl": "", "tagNameList": [],
+            "dubbingList": [
+                {"websiteParam": "serie-pt", "dubLang": "pt",
+                 "category": "1", "name": "Titulo PT"},
+                {"websiteParam": "serie-en", "dubLang": "en",
+                 "category": "1", "name": "Titulo EN"},
+                {"websiteParam": "serie-es", "dubLang": "es",
+                 "category": "1", "name": "Titulo ES"},
+            ],
+            "episodeVo": [{"seriesNo": 1, "subtitlingList": [
+                {"languageAbbr": "pt", "language": "Portugues",
+                 "subtitlingUrl": "https://site.teste/pt.vtt"},
+                {"languageAbbr": "en", "language": "English",
+                 "subtitlingUrl": "https://site.teste/en.vtt"},
+            ]}],
+            "seasons": [],
+        }}}
+        html = ('<script id="__NEXT_DATA__" type="application/json">'
+                + json.dumps(page) + '</script>').encode()
+        with patch.object(server, "get_source", return_value=(html, {})):
+            meta = server.meta_from_page(LINK1)
+        self.assertEqual(meta["langs"], ["pt"])
+        self.assertEqual([v["param"] for v in meta["variants"]], ["serie-pt"])
+        self.assertEqual(meta["variants"][0]["lang"], "pt")
+
+    def test_group_library_items_agrupa_temporadas_e_separa_spinoff(self):
+        def item(id_, title, param, seasons, parent=None, variant=None, category="series"):
+            return {"id": id_, "title": title, "rawName": title, "category": category,
+                    "host": "site.teste", "param": param, "parentId": parent,
+                    "variantLabel": variant, "totalEpisodes": 12,
+                    "seasons": seasons, "langs": ["pt"]}
+
+        dex1 = item("1", "Dexter Temporada 1", "dexter-s1", [
+            {"name": "Temporada 1", "param": "dexter-s1", "episodes": 12},
+            {"name": "Temporada 2", "param": "dexter-s2", "episodes": 0}])
+        dex2 = item("2", "Dexter Temporada 2", "dexter-s2", [
+            {"name": "Temporada 1", "param": "dexter-s1", "episodes": 0},
+            {"name": "Temporada 2", "param": "dexter-s2", "episodes": 12}], parent="1")
+        dex3 = item("3", "Dexter Temporada 3", "dexter-s3", [
+            {"name": "Temporada 3", "param": "dexter-s3", "episodes": 12}], parent="1")
+        dex_pt = item("1pt", "Dexter Temporada 1 · Áudio PT", "dexter-s1-pt", [
+            {"name": "Temporada 1", "param": "dexter-s1-pt", "episodes": 12}],
+            parent="1", variant="Áudio PT")
+        spinoff = item("9", "Dexter: Pecado Original", "dexter-po", [
+            {"name": "not_season", "param": "dexter-po", "episodes": 10}])
+
+        cards = server.group_library_items([dex1, dex2, spinoff, dex3, dex_pt])
+        self.assertEqual([c["title"] for c in cards],
+                         ["Dexter", "Dexter: Pecado Original"])
+        dexter = cards[0]
+        self.assertEqual([s["name"] for s in dexter["seasons"]],
+                         ["Temporada 1", "Temporada 2", "Temporada 3"])
+        self.assertEqual([s["param"] for s in dexter["seasons"]],
+                         ["dexter-s1", "dexter-s2", "dexter-s3"])
+        self.assertEqual([a["param"] for a in dexter["seasons"][0]["alts"]],
+                         ["dexter-s1-pt"])
+        self.assertEqual(set(dexter["ids"]), {"1", "2", "3", "1pt"})
+        self.assertEqual(cards[1]["id"], "9")
+
+    def test_group_library_items_base_sem_numero_e_t2(self):
+        base = {"id": "20", "title": "A Imperatriz", "rawName": "A Imperatriz",
+                "category": "series", "host": "site.teste", "param": "imp-1",
+                "totalEpisodes": 6, "langs": ["pt"],
+                "seasons": [{"name": "Temporada 1", "param": "imp-1", "episodes": 6},
+                            {"name": "Temporada 2", "param": "imp-2", "episodes": 0}]}
+        t2 = {"id": "21", "title": "A Imperatriz Temporada 2",
+              "rawName": "A Imperatriz Temporada 2", "category": "series",
+              "host": "site.teste", "param": "imp-2", "parentId": "20",
+              "totalEpisodes": 6, "langs": ["pt"],
+              "seasons": [{"name": "Temporada 1", "param": "imp-1", "episodes": 0},
+                          {"name": "Temporada 2", "param": "imp-2", "episodes": 6}]}
+        cards = server.group_library_items([base, t2])
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["title"], "A Imperatriz")
+        self.assertEqual(cards[0]["id"], "20")
+        self.assertEqual([s["name"] for s in cards[0]["seasons"]],
+                         ["Temporada 1", "Temporada 2"])
+
+    def test_group_library_items_dedupe_audio_filme(self):
+        main = {"id": "10", "title": "Filme Teste", "rawName": "Filme Teste",
+                "category": "movie", "host": "site.teste", "param": "filme-1",
+                "totalEpisodes": 1, "langs": ["pt"],
+                "seasons": [{"name": "Parte 1", "param": "filme-1", "episodes": 1}]}
+        var = {"id": "11", "title": "Filme Teste · Áudio PT",
+               "rawName": "Filme Teste", "category": "movie",
+               "host": "site.teste", "param": "filme-1-pt", "parentId": "10",
+               "variantLabel": "Áudio PT", "totalEpisodes": 1, "langs": ["pt"],
+               "seasons": [{"name": "Parte 1", "param": "filme-1-pt", "episodes": 1}]}
+        cards = server.group_library_items([main, var])
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["id"], "10")
+        self.assertEqual(cards[0]["title"], "Filme Teste")
+        self.assertEqual(set(cards[0].get("ids") or []), {"10", "11"})
+
+    def test_netguard_tenta_proximo_ip_apos_timeout(self):
+        ips = [ipaddress.ip_address("93.184.216.34"),
+               ipaddress.ip_address("93.184.216.35")]
+        attempts = []
+
+        class FakeResp:
+            headers = {}
+
+            def __init__(self):
+                self._sent = False
+
+            def read(self, _n=-1):
+                if not self._sent:
+                    self._sent = True
+                    return b"ok"
+                return b""
+
+        class FakeOpener:
+            def __init__(self, ip):
+                self.ip = ip
+
+            def open(self, req, timeout=None):
+                attempts.append((str(self.ip), timeout))
+                if str(self.ip) == str(ips[0]):
+                    raise urllib.error.URLError(TimeoutError("timed out"))
+                return FakeResp()
+
+        def fake_build_opener(*handlers):
+            pinned = [h._pinned_ip for h in handlers if hasattr(h, "_pinned_ip")]
+            return FakeOpener(pinned[-1])
+
+        netguard.add_source_host("example.test")
+        try:
+            with patch.object(netguard, "_resolve", return_value=ips), \
+                 patch.object(urllib.request, "build_opener", side_effect=fake_build_opener):
+                data, _headers, _target = netguard.get(
+                    "https://example.test/x", timeout=10, purpose="source")
+        finally:
+            netguard._source_hosts.discard("example.test")
+        self.assertEqual(data, b"ok")
+        self.assertEqual([a[0] for a in attempts], [str(ips[0]), str(ips[1])])
+        self.assertTrue(all(timeout <= 5.0 for _ip, timeout in attempts))
+
+    def test_play_sempre_busca_fresco(self):
+        g = self.guest()
+        calls = []
+
+        def fake_build(host, param, ep, is_movie=False, fresh=False):
+            calls.append(fresh)
+            return {"sources": [{"url": "https://site.teste/lista.m3u8",
+                                 "label": "720p"}], "subtitles": []}
+
+        with patch.object(server, "build_episode", side_effect=fake_build):
+            status, _, data = g.request(
+                "GET", "/api/play?host=site.teste&param=serie-1&ep=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, [True])
 
     def test_append_concorrente_preserva_todos(self):
         def append(i):
