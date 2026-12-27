@@ -276,7 +276,14 @@ def _limited_decompress(raw: bytes, encoding: str, limit: int) -> bytes:
 
 def get(url, timeout=25, headers=None, purpose="asset", max_bytes=None,
         max_redirects=None, resolve=True):
-    """GET seguro: IP fixado por salto, sem proxy, sem DNS rebinding e sem zip bomb."""
+    """GET seguro: IPs validados por salto, sem proxy, sem DNS rebinding e sem zip bomb.
+
+    Em cada salto, tenta os IPs ja resolvidos/validados em sequencia, sempre
+    fixando a conexao (Host/SNI originais) no IP da tentativa. O prazo total
+    do salto e o `timeout` informado; com mais de um IP, cada tentativa usa
+    no maximo 5s, para um IP travado nao consumir o prazo inteiro. Erros
+    HTTP nao-redirecionamento sao definitivos e nao disparam nova tentativa.
+    """
     limit = max_bytes or _max_bytes
     hops = _max_redirects if max_redirects is None else max_redirects
     target = url_string(validate_url(url, purpose, resolve=False))
@@ -284,34 +291,52 @@ def get(url, timeout=25, headers=None, purpose="asset", max_bytes=None,
         parsed = urllib.parse.urlsplit(target)
         host = parsed.hostname or ""
         port = parsed.port or (80 if parsed.scheme == "http" else 443)
-        ip = str(_resolve(host, port)[0])  # IP validado; sem segundo DNS.
-        # ProxyHandler vazio desativa proxies de ambiente (que burlariam a checagem).
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), _NoRedirect,
-            _PinnedHTTPHandler(ip), _PinnedHTTPSHandler(ip))
-        req = urllib.request.Request(target, headers=headers or {})
-        try:
-            resp = opener.open(req, timeout=timeout)
-        except urllib.error.HTTPError as e:
-            if e.code not in (301, 302, 303, 307, 308) or hop >= hops:
-                raise
-            location = e.headers.get("Location")
-            if not location:
-                raise ValueError("Redirecionamento sem destino")
-            target = url_string(validate_url(
-                urllib.parse.urljoin(target, location), purpose, resolve=False))
-            continue
-        data = bytearray()
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
+        ips = _resolve(host, port)  # todos validados; sem segundo DNS.
+        hop_deadline = time.monotonic() + timeout
+        last_error = None
+        redirected = False
+        for ip in ips:
+            remaining = hop_deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            data.extend(chunk)
-            if len(data) > limit:
-                raise ValueError("Resposta muito grande")
-        data = _limited_decompress(
-            bytes(data), resp.headers.get("Content-Encoding") or "", limit)
-        return data, resp.headers, target
+            attempt_timeout = remaining if len(ips) == 1 else min(remaining, 5.0)
+            # ProxyHandler vazio desativa proxies de ambiente (que burlariam a checagem).
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirect,
+                _PinnedHTTPHandler(str(ip)), _PinnedHTTPSHandler(str(ip)))
+            req = urllib.request.Request(target, headers=headers or {})
+            try:
+                resp = opener.open(req, timeout=attempt_timeout)
+                data = bytearray()
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise ValueError("Resposta muito grande")
+            except urllib.error.HTTPError as e:
+                if e.code not in (301, 302, 303, 307, 308) or hop >= hops:
+                    raise
+                location = e.headers.get("Location")
+                if not location:
+                    raise ValueError("Redirecionamento sem destino")
+                target = url_string(validate_url(
+                    urllib.parse.urljoin(target, location), purpose, resolve=False))
+                redirected = True
+                break
+            except (urllib.error.URLError, OSError,
+                    http.client.HTTPException) as e:
+                last_error = e
+                continue
+            data = _limited_decompress(
+                bytes(data), resp.headers.get("Content-Encoding") or "", limit)
+            return data, resp.headers, target
+        if redirected:
+            continue
+        if last_error is not None:
+            raise last_error
+        raise TimeoutError("tempo esgotado ao contatar a origem")
     raise ValueError("Redirecionamentos demais")
 
 
