@@ -414,6 +414,90 @@ class LYPlayTests(unittest.TestCase):
         self.assertEqual(cards[0]["title"], "Filme Teste")
         self.assertEqual(set(cards[0].get("ids") or []), {"10", "11"})
 
+    def test_fetch_por_host_limita_concorrencia(self):
+        lock = threading.Lock()
+        active = {}
+        peak = {}
+
+        def fake_meta(url):
+            host = urllib.parse.urlparse(url).netloc
+            with lock:
+                active[host] = active.get(host, 0) + 1
+                peak[host] = max(peak.get(host, 0), active[host])
+            try:
+                time.sleep(0.05)
+                return {"id": url}
+            finally:
+                with lock:
+                    active[host] -= 1
+
+        urls = [f"https://h{n}.teste/pt/detail/drama/serie-{i}/1"
+                for n in (1, 2) for i in range(3)]
+        try:
+            with patch.object(server, "meta_from_page", side_effect=fake_meta):
+                results = server._fetch_metas_parallel(urls)
+        finally:
+            for host in ("h1.teste", "h2.teste"):
+                server._host_last_start.pop(host, None)
+                server._host_cooldown_until.pop(host, None)
+                server._host_fetch_semaphores.pop(host, None)
+        self.assertTrue(all(err is None for _res, err in results.values()))
+        self.assertEqual(len(results), 6)
+        self.assertTrue(all(count <= 2 for count in peak.values()))
+
+    def test_fetch_429_entra_em_cooldown(self):
+        calls = []
+
+        def fake_meta(url):
+            calls.append(url)
+            if "h429.test" in url:
+                raise urllib.error.HTTPError(
+                    url, 429, "Too Many Requests", None, io.BytesIO(b"rate limited"))
+            return {"id": url}
+
+        bad1 = "https://h429.test/pt/detail/drama/serie-1/1"
+        bad2 = "https://h429.test/pt/detail/drama/serie-2/1"
+        good = "https://ok.test/pt/detail/drama/serie-3/1"
+        try:
+            with patch.object(server, "meta_from_page", side_effect=fake_meta):
+                results = server._fetch_metas_parallel([bad1, bad2, good])
+        finally:
+            server._host_last_start.pop("h429.test", None)
+            server._host_cooldown_until.pop("h429.test", None)
+            server._host_fetch_semaphores.pop("h429.test", None)
+        self.assertEqual(calls.count(bad1), 1)
+        self.assertNotIn(bad2, calls)
+        self.assertIsNotNone(results[bad1][1])
+        self.assertIsNotNone(results[bad2][1])
+        self.assertIsNone(results[good][1])
+
+    def test_biblioteca_degradada_mescla_e_mantem_anterior(self):
+        def card(i, unavailable=False, seasons=2):
+            all_seasons = [
+                {"name": "Temporada 1", "param": f"p{i}s1", "episodes": 10},
+                {"name": "Temporada 2", "param": f"p{i}s2", "episodes": 10},
+            ]
+            return {"id": str(i), "title": f"Obra {i}", "category": "series",
+                    "host": "h.test", "param": f"p{i}s1",
+                    "totalEpisodes": 10, "unavailable": unavailable,
+                    "seasons": all_seasons[:seasons]}
+
+        prev = [card(i) for i in range(10)]
+        new = [card(0, unavailable=True, seasons=0), card(1, seasons=1)]
+        new += [card(i) for i in range(2, 7)]
+        self.assertTrue(server._library_is_degraded(new, prev))
+        self.assertTrue(server._library_is_degraded(
+            [card(i, unavailable=(i < 3)) for i in range(10)], prev))
+        self.assertFalse(server._library_is_degraded(
+            [card(i) for i in range(10)], prev))
+
+        merged = server._merge_library_items(new, prev)
+        self.assertEqual(len(merged), 10)
+        by_title = {c["title"]: c for c in merged}
+        self.assertFalse(by_title["Obra 0"].get("unavailable"))
+        self.assertEqual(len(by_title["Obra 0"]["seasons"]), 2)
+        self.assertEqual(len(by_title["Obra 1"]["seasons"]), 2)
+
     def test_netguard_tenta_proximo_ip_apos_timeout(self):
         ips = [ipaddress.ip_address("93.184.216.34"),
                ipaddress.ip_address("93.184.216.35")]

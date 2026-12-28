@@ -122,10 +122,23 @@ _started = time.time()
 # Cache persistente SOMENTE da biblioteca (titulos/metadados). Nunca guarda
 # fontes de midia: /api/play e /api/cast/prepare buscam o episodio frescos.
 LIBRARY_CACHE_FILE = "library-cache.json"
-LIBRARY_CACHE_REFRESH_TTL = 300
+LIBRARY_CACHE_REFRESH_TTL = 1800
 _library_refresh_lock = threading.Lock()
 _library_refreshing = False
 _library_last_refresh_attempt = 0.0
+
+# Busca educada as fontes na remontagem da biblioteca: no maximo 2 buscas
+# simultaneas por host, com intervalo minimo entre inicios do mesmo host.
+# Apos um 429/rate-limit, o host fica em cooldown nesta remontagem e nas
+# seguintes (memoria do processo) por HOST_RATE_LIMIT_COOLDOWN segundos.
+HOST_FETCH_MAX_CONCURRENT = 2
+HOST_FETCH_MIN_INTERVAL = 0.35
+HOST_RATE_LIMIT_COOLDOWN = 1800
+_host_fetch_semaphores = {}
+_host_fetch_semaphores_lock = threading.Lock()
+_host_last_start = {}
+_host_pace_lock = threading.Lock()
+_host_cooldown_until = {}
 
 # Diagnostico somente-leitura: prazo/entradas por cache, sem expor conteudo.
 diagnostics.register_cache("server._cache", _cache)
@@ -576,8 +589,65 @@ def meta_from_page(url):
     }
 
 
+def _host_fetch_semaphore(host):
+    with _host_fetch_semaphores_lock:
+        sem = _host_fetch_semaphores.get(host)
+        if sem is None:
+            sem = threading.Semaphore(HOST_FETCH_MAX_CONCURRENT)
+            _host_fetch_semaphores[host] = sem
+        return sem
+
+
+def _host_in_cooldown(host):
+    return time.monotonic() < _host_cooldown_until.get(host, 0.0)
+
+
+def _wait_host_turn(host):
+    with _host_pace_lock:
+        now = time.monotonic()
+        start = max(now, _host_last_start.get(host, 0.0) + HOST_FETCH_MIN_INTERVAL)
+        _host_last_start[host] = start
+    delay = start - now
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _is_rate_limit_error(e):
+    if not isinstance(e, urllib.error.HTTPError):
+        return False
+    if e.code == 429:
+        return True
+    try:
+        body = e.read().decode("utf-8", "ignore").lower()
+    except Exception:
+        return False
+    return "1015" in body or "rate limit" in body or "too many requests" in body
+
+
+def _fetch_meta_polite(url):
+    host = netguard.normalize_host(urllib.parse.urlparse(url).netloc)
+    if _host_in_cooldown(host):
+        raise ValueError("host em cooldown por rate limit")
+    with _host_fetch_semaphore(host):
+        if _host_in_cooldown(host):
+            raise ValueError("host em cooldown por rate limit")
+        _wait_host_turn(host)
+        try:
+            return meta_from_page(url)
+        except Exception as e:
+            if _is_rate_limit_error(e):
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                _host_cooldown_until[host] = time.monotonic() + HOST_RATE_LIMIT_COOLDOWN
+                print("rate limit em fonte; host em cooldown nesta remontagem",
+                      file=sys.stderr)
+            raise
+
+
 def _meta_cached(url):
-    return cached("meta:" + url, 6 * 3600, lambda u=url: meta_from_page(u))
+    return cached("meta:" + url, 6 * 3600, lambda u=url: _fetch_meta_polite(u))
 
 
 def _fallback_item(url):
@@ -866,9 +936,81 @@ def _save_library_cache(items):
         print("falha ao salvar cache da biblioteca:", type(e).__name__, file=sys.stderr)
 
 
+def _library_is_degraded(new_items, prev_items):
+    """Remontagem muito menor ou com indisponiveis demais nao substitui a boa."""
+    if not prev_items:
+        return False
+    if len(new_items) < len(prev_items) * 0.85:
+        return True
+    if new_items:
+        unavailable = sum(1 for i in new_items if i.get("unavailable"))
+        if unavailable / len(new_items) > 0.20:
+            return True
+    return False
+
+
+def _merge_library_items(new_items, prev_items):
+    """Preserva capa/metadados/temporadas anteriores onde a rodada falhou."""
+    if not prev_items:
+        return list(new_items)
+
+    def key(item):
+        return (item.get("category") or "", _base_title(item.get("title") or "").casefold())
+
+    prev_by_key = {}
+    for prev in prev_items:
+        prev_by_key.setdefault(key(prev), prev)
+    merged = []
+    seen_keys = set()
+    for card in new_items:
+        k = key(card)
+        seen_keys.add(k)
+        prev = prev_by_key.get(k)
+        if prev is None:
+            merged.append(card)
+            continue
+        if card.get("unavailable") and not prev.get("unavailable"):
+            merged.append(dict(prev))
+            continue
+        if card.get("category") == "movie":
+            merged.append(card)
+            continue
+        card = dict(card)
+        by_number = {}
+        for entry in card.get("seasons") or []:
+            by_number[_season_number(entry.get("name")) or 1] = entry
+        for prev_entry in prev.get("seasons") or []:
+            number = _season_number(prev_entry.get("name")) or 1
+            if number not in by_number:
+                by_number[number] = dict(prev_entry)
+        card["seasons"] = [by_number[n] for n in sorted(by_number)]
+        merged.append(card)
+    for prev in prev_items:
+        if key(prev) not in seen_keys:
+            merged.append(prev)
+    return merged
+
+
 def _fresh_library_items():
-    """Monta a biblioteca do zero e salva uma copia publica se houver item util."""
-    items = public_items(group_library_items(expand_library()))
+    """Monta a biblioteca do zero e salva uma copia publica se houver item util.
+
+    Se a remontagem vier degradada em relacao ao cache atual (total caiu
+    mais de 15% ou indisponiveis acima de 20%), ela e mesclada com a
+    biblioteca boa anterior (itens/temporadas que falharam mantem os
+    metadados anteriores) em vez de substitui-la por uma versao pior.
+    """
+    new_items = public_items(group_library_items(expand_library()))
+    prev_read = _read_library_cache()
+    prev_items = prev_read[1] if prev_read else []
+    items = new_items
+    if prev_items:
+        degraded = _library_is_degraded(new_items, prev_items)
+        items = _merge_library_items(new_items, prev_items)
+        if degraded:
+            unavailable = sum(1 for i in new_items if i.get("unavailable"))
+            print(f"biblioteca degradada rejeitada: total {len(prev_items)}->{len(new_items)} "
+                  f"indisponiveis={unavailable}; biblioteca anterior mesclada mantida",
+                  file=sys.stderr)
     if items and any(not i.get("unavailable") for i in items):
         _save_library_cache(items)
     return items
@@ -878,7 +1020,7 @@ def _start_library_refresh():
     global _library_refreshing, _library_last_refresh_attempt
     with _library_refresh_lock:
         now = time.time()
-        if _library_refreshing or now - _library_last_refresh_attempt < 60:
+        if _library_refreshing or now - _library_last_refresh_attempt < 600:
             return
         _library_refreshing = True
         _library_last_refresh_attempt = now
