@@ -89,9 +89,9 @@ class ResponsividadeTests(unittest.TestCase):
     def test_hlsjs_e_carregado_antes_do_app(self):
         self.assertTrue((ROOT / "static" / "hls.min.js").is_file())
         self.assertIn('src="/hls.min.js"', HTML)
-        self.assertIn("'/app.js?v=20261227-busca'", HTML)
-        self.assertIn("'/app.compat.js?v=20261227-busca'", HTML)
-        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js?v=20261227-busca'"))
+        self.assertIn("'/app.js?v=20261228-ux'", HTML)
+        self.assertIn("'/app.compat.js?v=20261228-ux'", HTML)
+        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js?v=20261228-ux'"))
 
     def test_busca_por_temporada_e_plural_nos_dois_fronts(self):
         compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
@@ -102,6 +102,26 @@ class ResponsividadeTests(unittest.TestCase):
             self.assertIn("preferredParam", src)
             self.assertIn("seasonCountText", src)
             self.assertNotIn("temporada(s)", src)
+
+    def test_ux_admin_busca_e_player_nos_dois_fronts(self):
+        compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
+        for src in (JS, compat):
+            self.assertIn("applyAdminVisibility", src)
+            self.assertIn("clearSearch", src)
+            self.assertIn("sortLibraryItems", src)
+            self.assertIn("updatePtButton", src)
+            self.assertIn("togglePass", src)
+            self.assertIn("Não consegui carregar. Tente de novo.", src)
+            self.assertIn("Próximo episódio automático", src)
+            self.assertNotIn("split('.')[1]", src)
+            self.assertNotIn('split(".")[1]', src)
+        self.assertNotIn("store.get('quality', '720p')", JS)
+        self.assertNotIn('store.get("quality", "720p")', compat)
+        for trecho in ('id="searchClear"', 'id="sortSel"', 'id="backTop"',
+                       'id="togglePass"', 'novalidate', 'Transmitir pra TV',
+                       'Qualidade', 'Legenda', 'id="backPlayerBtn"',
+                       'id="retryLoadBtn"'):
+            self.assertIn(trecho, HTML)
 
     def test_build_compat_para_tv_antiga_esta_presente(self):
         compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
@@ -116,7 +136,7 @@ class ResponsividadeTests(unittest.TestCase):
         self.assertIn("__onGCastApiAvailable", HTML)
         self.assertIn('id="castBtn"', HTML)
         self.assertIn('id="castModal"', HTML)
-        self.assertIn('id="castBtn" title="Transmitir para Chromecast" hidden', HTML)
+        self.assertIn('id="castBtn" title="Transmitir pra TV" hidden', HTML)
         for trecho in (
             "window.chrome.cast.initialize",
             "window.chrome.cast.requestSession",

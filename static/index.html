@@ -50,7 +50,7 @@
   </script>
   <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body class="logged-out">
   <header>
     <div class="logo">LY<span>Play</span></div>
     <nav>
@@ -61,7 +61,7 @@
       <button class="tab" data-tab="favorites">Favoritos</button>
       <button class="tab" data-tab="explore">Explorar</button>
     </nav>
-    <div class="searchbox"><input id="search" placeholder="Buscar título…" autocomplete="off"></div>
+    <div class="searchbox"><input id="search" placeholder="Buscar título…" autocomplete="off"><button id="searchClear" class="search-clear hide" type="button" aria-label="Limpar busca" title="Limpar busca">×</button></div>
     <button class="iconbtn" id="ptBtn" title="Mostrar só títulos com áudio em português">🇧🇷 PT</button>
     <button class="iconbtn" id="mobileBtn" title="Ativar layout compacto para celular" aria-pressed="false">📱 Celular</button>
     <button class="iconbtn" id="linksBtn" title="Meus links">🔗 Links</button>
@@ -88,7 +88,15 @@
       <div id="siteButtons" class="site-buttons"></div>
     </div>
 
-    <h2 class="sec">Sua biblioteca <span id="resultCount"></span></h2>
+    <h2 class="sec"><span id="libraryTitle">Sua biblioteca</span> <span id="resultCount"></span></h2>
+    <div class="library-toolbar">
+      <label class="sort-label" for="sortSel">Ordenar por
+        <select id="sortSel">
+          <option value="az">A–Z</option>
+          <option value="recent">Vistos por último</option>
+        </select>
+      </label>
+    </div>
     <div id="grid"></div>
   </main>
 
@@ -128,11 +136,13 @@
       <div class="t"><b id="playerTitle"></b><small id="playerSub"></small></div>
       <button class="iconbtn" id="prevEp" title="Episódio anterior (P)">⏮</button>
       <button class="iconbtn" id="nextEp" title="Próximo episódio / pular créditos (N)">⏭</button>
-      <button class="iconbtn" id="castBtn" title="Transmitir para Chromecast" hidden>📺 Cast</button>
+      <button class="iconbtn" id="castBtn" title="Transmitir pra TV" hidden>📺 Transmitir pra TV</button>
       <button class="iconbtn" id="fullscreenBtn" title="Tela cheia (F)">⛶</button>
-      <select id="qualitySel" title="Qualidade" onchange="setQuality(this.value)"></select>
-      <select id="subSel" title="Legendas" onchange="setSubtitle(this.value)"></select>
-      <button class="iconbtn" id="closePlayer" title="Fechar (Esc)">✕</button>
+      <label class="player-select-label">Qualidade <select id="qualitySel" title="Qualidade" onchange="setQuality(this.value)"></select></label>
+      <label class="player-select-label">Legenda <select id="subSel" title="Legenda" onchange="setSubtitle(this.value)"></select></label>
+      <button class="iconbtn" id="retryLoadBtn" title="Não carregou? Tentar de novo">↻ Não carregou? Tentar de novo</button>
+      <button class="iconbtn" id="backPlayerBtn" title="Voltar">← Voltar</button>
+      <button class="iconbtn" id="closePlayer" title="Fechar (Esc)" aria-label="Fechar player">✕</button>
     </div>
     <div class="player-body">
       <div id="videoWrap"></div>
@@ -180,11 +190,14 @@
     <div class="links-panel login-panel">
       <h2>🔒 LYPlay privado</h2>
       <p class="muted">Entre com a conta que o administrador criou para você.</p>
-      <form id="loginForm">
+      <form id="loginForm" novalidate>
         <label for="loginUser">Usuário</label>
         <input id="loginUser" autocomplete="username" spellcheck="false" required>
         <label for="loginPass">Senha</label>
-        <input id="loginPass" type="password" autocomplete="current-password" required>
+        <div class="password-row">
+          <input id="loginPass" type="password" autocomplete="current-password" required>
+          <button class="btn" id="togglePass" type="button" aria-label="Mostrar ou ocultar a senha">Mostrar</button>
+        </div>
         <label class="remember-row"><input type="checkbox" id="rememberMe"> Continuar logado neste navegador</label>
         <p class="login-error" id="loginError"></p>
         <button class="btn primary" type="submit">Entrar</button>
@@ -226,6 +239,8 @@
     </div>
   </div>
 
+  <button id="backTop" class="back-top hide" type="button" aria-label="Voltar ao topo">↑ Topo</button>
+
   <div id="toast"></div>
   <!-- Google Cast oficial: o botao so aparece quando o SDK esta disponivel.
        Em TVs antigas/HTTP local o SDK pode nao carregar; o player segue normal. -->
@@ -246,7 +261,7 @@
   (function () {
     var legacy = false;
     try { new Function('return async function(){};'); } catch (e) { legacy = true; }
-    document.write('<script src="' + (legacy ? '/app.compat.js?v=20261227-busca' : '/app.js?v=20261227-busca') + '"><\/script>');
+    document.write('<script src="' + (legacy ? '/app.compat.js?v=20261228-ux' : '/app.js?v=20261228-ux') + '"><\/script>');
   })();
   </script>
 </body>

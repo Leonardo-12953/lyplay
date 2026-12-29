@@ -367,3 +367,76 @@ html[data-layout="tablet"] .episodes { padding-left: 20px; padding-right: 20px; 
 
 /* desktop: nenhuma regra extra — e exatamente o layout original. */
 html[data-layout="desktop"] { --layout-mode: desktop; }
+
+/* UX 28/12: leitura para familia, alvos de toque e feedback visual.
+   Regras abaixo sobrescrevem as anteriores de proposito. */
+body { font-size: 16px; }
+.muted, #resultCount, .card p, .continue-info small, .shortcuts, .player-head .t small, .eppct { color: #aeb8cf; }
+#resultCount { font-size: 14px; }
+.card p { font-size: 13px; }
+.continue-info small { font-size: 12.5px; }
+.shortcuts { font-size: 12px; }
+.player-head .t small { font-size: 12.5px; }
+.eppct { font-size: 11px; }
+.tab, .iconbtn { min-height: 44px; }
+.tab { font-size: 15px; padding: 12px 16px; }
+.fav { width: 44px; height: 44px; font-size: 22px; background: rgba(0,0,0,.72); border: 1px solid #ffffff44; }
+.fav.on { background: var(--accent); color: #fff; }
+.closex { width: 44px; height: 44px; font-size: 26px; background: rgba(0,0,0,.88); }
+.detail-inner { position: relative; }
+.season-tabs { gap: 8px; }
+.st { min-height: 44px; padding: 12px 18px; font-size: 14px; }
+.ep { min-height: 48px; padding: 12px 14px; font-size: 13.5px; }
+.playmini { width: 44px; height: 44px; font-size: 18px; opacity: .92; }
+.x { min-width: 44px; min-height: 44px; font-size: 22px; }
+.lang { font-size: 12px; font-weight: 800; padding: 5px 9px; color: #fff; background: rgba(0,0,0,.8); border: 1px solid #ffffff55; }
+.poster-fallback {
+  position: absolute; inset: 0; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical;
+  overflow: hidden; align-items: center; justify-content: center; text-align: center;
+  font-size: 15px; line-height: 1.35; font-weight: 700; color: #cfd6e8; padding: 14px;
+  background: linear-gradient(140deg, #283350, #121622); background-size: 200% 200%;
+  animation: posterShimmer 1.8s ease-in-out infinite;
+}
+@keyframes posterShimmer { 0% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } 100% { background-position: 0% 50%; } }
+.card img, .detail-poster img, .continue-poster img { opacity: 0; transition: opacity .3s, transform .35s; }
+.card img.loaded, .detail-poster img.loaded, .continue-poster img.loaded { opacity: 1; }
+.spinner {
+  display: inline-block; width: 42px; height: 42px; border: 5px solid #ffffff33;
+  border-top-color: #fff; border-radius: 50%; animation: spin .8s linear infinite;
+  vertical-align: middle; margin-right: 12px;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.loader { font-size: 16px; color: #fff; }
+.player-loading {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,.72); color: #fff; font-size: 17px; font-weight: 700; z-index: 6;
+  text-align: center; padding: 16px;
+}
+.search-clear {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  width: 36px; height: 36px; border: 0; border-radius: 50%; background: transparent;
+  color: #cfd6e8; font-size: 24px; line-height: 1;
+}
+.search-clear:hover { color: #fff; }
+.library-toolbar { margin: -4px 0 14px; display: flex; justify-content: flex-end; }
+.sort-label { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.sort-label select {
+  min-height: 44px; background: var(--panel2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 9px; padding: 9px 12px; font-size: 15px;
+}
+.back-top {
+  position: fixed; right: 18px; bottom: 22px; z-index: 90; min-height: 48px;
+  padding: 12px 18px; border: 0; border-radius: 999px;
+  background: linear-gradient(135deg, var(--accent), var(--accent2));
+  color: #fff; font-weight: 800; font-size: 15px; box-shadow: 0 10px 26px #000a;
+}
+.player-select-label { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 700; color: var(--text); white-space: nowrap; }
+.player-select-label select { min-height: 40px; }
+.password-row { display: flex; gap: 8px; align-items: stretch; }
+.password-row input { flex: 1; }
+.password-row .btn { min-height: 44px; white-space: nowrap; }
+.login-error.neutral { color: #9fc0e8 !important; }
+body.logged-out header, body.logged-out main { visibility: hidden; }
+body.logged-out #loginModal { background: #090b12; }
+.watched-mark { color: #4ade80; font-weight: 800; white-space: nowrap; }
+#ptBtn.on { font-weight: 800; }

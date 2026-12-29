@@ -19,6 +19,16 @@ const store = {
 let me = null;
 function userName() { return (me && me.name) || 'Usuário'; }
 function isAdmin() { return !!(me && me.role === 'admin'); }
+function applyAdminVisibility() {
+  const admin = isAdmin();
+  ['#linksBtn', '#reloadBtn'].forEach(sel => {
+    const el = $(sel);
+    if (el) el.classList.toggle('hide', !admin);
+  });
+  const explore = document.querySelector('[data-tab="explore"]');
+  if (explore) explore.classList.toggle('hide', !admin);
+  if (!admin && ui.tab === 'explore') ui.tab = 'home';
+}
 function csrfToken() {
   const m = document.cookie.match(/(?:^|; )lyplay_csrf=([^;]+)/);
   return (m ? decodeURIComponent(m[1]) : '') || (me && me.csrf) || '';
@@ -101,11 +111,11 @@ function beaconState(changes) {
 }
 
 let library = [];
-let ui = { tab: 'home', query: '', seasonParam: null };
+let ui = { tab: 'home', query: '', seasonParam: null, sort: store.get('sort', 'az') };
 
 const state = {
   item: null, ep: 1, sources: [], subtitles: [], seasons: [], episodes: [],
-  quality: null, subtitle: '', player: null, hls: null, saveTimer: null, lastSaved: 0
+  quality: null, subtitle: '', player: null, hls: null, saveTimer: null, lastSaved: 0, closingPlayer: false
 };
 
 function esc(s) {
@@ -171,6 +181,58 @@ function seasonByNumber(item, number) {
     return m && parseInt(m[0], 10) === number;
   }) || null;
 }
+function clearSearch() {
+  ui.query = '';
+  const input = $('#search');
+  if (input) { input.value = ''; input.focus(); }
+  updateSearchClear();
+  renderGrid();
+}
+function updateSearchClear() {
+  const btn = $('#searchClear');
+  if (btn) btn.classList.toggle('hide', !ui.query.trim());
+}
+function compareNatural(a, b) {
+  const ax = normalizeSearchText(titleOf(a)).match(/\d+|\D+/g) || [];
+  const bx = normalizeSearchText(titleOf(b)).match(/\d+|\D+/g) || [];
+  const n = Math.min(ax.length, bx.length);
+  for (let i = 0; i < n; i++) {
+    if (/^\d+$/.test(ax[i]) && /^\d+$/.test(bx[i])) {
+      const diff = parseInt(ax[i], 10) - parseInt(bx[i], 10);
+      if (diff) return diff;
+    } else if (ax[i] !== bx[i]) {
+      return ax[i] < bx[i] ? -1 : 1;
+    }
+  }
+  return ax.length - bx.length;
+}
+function latestProgressFor(item) {
+  const list = allProgressFor(item).sort((x, y) => (y.updated || 0) - (x.updated || 0));
+  return list.length ? list[0] : null;
+}
+function sortLibraryItems(items) {
+  const out = items.slice();
+  if (ui.sort === 'recent') {
+    out.sort((a, b) => {
+      const pa = latestProgressFor(a);
+      const pb = latestProgressFor(b);
+      const diff = ((pb && pb.updated) || 0) - ((pa && pa.updated) || 0);
+      return diff || compareNatural(a, b);
+    });
+  } else {
+    out.sort(compareNatural);
+  }
+  return out;
+}
+function relevanceTier(item, q, wanted) {
+  const title = normalizeSearchText(titleOf(item));
+  const base = wanted ? wanted.base : q;
+  if (title.startsWith(base)) return 0;
+  if (title.includes(base)) return 1;
+  if (wanted && seasonByNumber(item, wanted.number)) return 2;
+  if ((item.seasons || []).some(s => normalizeSearchText(s.name).includes(q))) return 2;
+  return 3;
+}
 
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
@@ -181,7 +243,7 @@ async function api(path, opts = {}) {
     appState = { progress: {}, favorites: [] };
     library = [];
     renderProfileButton();
-    showLogin('Sua sessão expirou. Entre novamente.');
+    showLogin('Sua sessão expirou. Entre novamente.', true);
   }
   let j = {};
   try { j = await r.json(); } catch (e) { /* resposta vazia */ }
@@ -226,6 +288,10 @@ function isFinished(p) {
 }
 
 function renderContinue() {
+  if (ui.query.trim() || ui.tab !== 'home') {
+    $('#continueSection').classList.add('hide');
+    return;
+  }
   const progress = appState.progress;
   const entries = Object.keys(progress).map(key => [key, progress[key]])
     .filter(([, p]) => p.time > 5 && p.duration > 0 && !isFinished(p))
@@ -264,16 +330,22 @@ function imgUrl(src, host = '') {
 
 function posterHtml(item, big = false) {
   const src = imgUrl(item.cover || item.backdrop, item.host);
-  const fail = `this.onerror=null;this.style.display='none';this.nextElementSibling.style.display='flex'`;
-  return src
-    ? `<img src="${esc(src)}" alt="" loading="lazy" onerror="${fail}"><div class="poster-fallback" style="display:none">${esc(titleOf(item).slice(0, 2).toUpperCase())}</div>`
-    : `<div class="poster-fallback">${esc(titleOf(item).slice(0, 2).toUpperCase())}</div>`;
+  const fallback = `<span class="poster-fallback">${esc(titleOf(item))}</span>`;
+  if (!src) return fallback;
+  return `${fallback}<img src="${esc(src)}" alt="" loading="lazy" onload="this.classList.add('loaded')" onerror="this.onerror=null;this.style.display='none';">`;
 }
 
 /* Filtro de audio PT: os sites so marcam a dublagem no nome original
    ([Português Dublado]) ou no rotulo da variante (Áudio PT). O campo langs
    nao serve, porque mistura legenda e quase todo titulo tem pt. */
 let filterPt = store.get('filterPt', false);
+function updatePtButton() {
+  const b = $('#ptBtn');
+  if (!b) return;
+  b.classList.toggle('on', filterPt);
+  b.setAttribute('aria-pressed', String(filterPt));
+  b.textContent = filterPt ? '🇧🇷 PT: ligado' : '🇧🇷 PT: desligado';
+}
 
 /* Layout: a escolha manual fica neste navegador (lyplay:layout) e prevalece
    sobre a deteccao automatica pela largura da area de visualizacao. */
@@ -334,7 +406,21 @@ async function renderGrid() {
     return wantedSeason && itemSearchText(i).includes(wantedSeason.base) &&
       !!seasonByNumber(i, wantedSeason.number);
   });
+  items = sortLibraryItems(items);
+  if (q) {
+    items = items.slice().sort((a, b) => relevanceTier(a, q, wantedSeason) - relevanceTier(b, q, wantedSeason));
+  }
+  const libraryTitle = $('#libraryTitle');
+  if (libraryTitle) {
+    libraryTitle.textContent = ui.tab === 'favorites' ? 'Favoritos'
+      : ui.tab === 'anime' ? 'Animes'
+      : ui.tab === 'series' ? 'Séries'
+      : ui.tab === 'movies' ? 'Filmes' : 'Sua biblioteca';
+  }
   $('#resultCount').textContent = `${items.length} título${items.length === 1 ? '' : 's'}` + (filterPt ? ' · só áudio PT' : '');
+  const emptyMsg = q
+    ? `<div class="empty">Nada encontrado para “${esc(ui.query.trim())}”.<br><button class="btn" onclick="clearSearch()">Limpar busca</button></div>`
+    : `<div class="empty">Nada aqui ainda.</div>`;
   $('#grid').innerHTML = items.map(item => {
     const p = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
     const wantedEntry = wantedSeason ? seasonByNumber(item, wantedSeason.number) : null;
@@ -343,14 +429,14 @@ async function renderGrid() {
       <div class="poster">
         ${posterHtml(item)}
         <span class="badge">${item.category === 'movie' ? 'FILME' : (item.anime ? 'ANIME' : 'SÉRIE')}</span>
-        ${(item.langs || []).length ? `<span class="lang">${esc(item.langs.slice(0, 2).join(' · '))}</span>` : ''}
-        <button class="fav ${favs.includes(item.id) ? 'on' : ''}" title="Favorito" onclick="event.stopPropagation();toggleFav('${js(item.id)}')">♥</button>
+        ${(item.langs || []).some(l => normalizeSearchText(l) === 'pt' || normalizeSearchText(l) === 'pt-br') ? `<span class="lang">🇧🇷 Áudio PT</span>` : ((item.langs || []).length ? `<span class="lang">${esc(item.langs.slice(0, 2).join(' · '))}</span>` : '')}
+        <button class="fav ${favs.includes(item.id) ? 'on' : ''}" title="Favorito" aria-label="Favoritar" aria-pressed="${favs.includes(item.id)}" onclick="event.stopPropagation();toggleFav('${js(item.id)}')">${favs.includes(item.id) ? '♥' : '♡'}</button>
         ${p && p.duration ? `<div class="cardbar"><i style="width:${Math.min(100, Math.round(p.time / p.duration * 100))}%"></i></div>` : ''}
       </div>
       <h3>${esc(titleOf(item))}</h3>
-      <p>${item.unavailable ? 'Site indisponível' : (item.category === 'movie' ? 'Filme' : seasonCountText(item))} · ${esc((item.host || '').split('.')[1] || 'servidor')}</p>
+      <p>${item.unavailable ? 'Site indisponível' : (item.category === 'movie' ? 'Filme' : seasonCountText(item))}${item.year ? ' · ' + esc(item.year) : ''}</p>
     </article>`;
-  }).join('') || `<div class="empty">Nada encontrado. Tente outra busca ou adicione links em <code>links.txt</code>.</div>`;
+  }).join('') || emptyMsg;
 }
 
 let exploreToken = 0;
@@ -433,6 +519,7 @@ async function apiPost(path, body = {}) {
 function renderProfileButton() {
   const b = $('#profileBtn');
   if (b) b.textContent = '👤 ' + userName() + ' ▾';
+  applyAdminVisibility();
 }
 
 function renderProfileMenu() {
@@ -449,19 +536,25 @@ function renderProfileMenu() {
     <button id="menuLogout">🚪 Sair</button>`;
 }
 
-function showLogin(msg = '') {
+function showLogin(msg = '', neutral = false) {
   const modal = $('#loginModal');
   if (modal) modal.classList.add('open');
+  document.body.classList.add('logged-out');
   document.body.style.overflow = 'hidden';
   const rememberEl = $('#rememberMe');
   if (rememberEl) rememberEl.checked = store.get('rememberMe', true);
-  if (msg) $('#loginError').textContent = msg;
+  const errorEl = $('#loginError');
+  if (errorEl) {
+    errorEl.classList.toggle('neutral', !!neutral);
+    errorEl.textContent = msg || '';
+  }
   setTimeout(() => { const user = $('#loginUser'); if (user) user.focus(); }, 50);
 }
 
 function hideLogin() {
   const modal = $('#loginModal');
   if (modal) modal.classList.remove('open');
+  document.body.classList.remove('logged-out');
   document.body.style.overflow = '';
   $('#loginError').textContent = '';
 }
@@ -469,7 +562,14 @@ function hideLogin() {
 async function doLogin(e) {
   e.preventDefault();
   const error = $('#loginError');
+  error.classList.remove('neutral');
   error.textContent = '';
+  const username = $('#loginUser').value.trim();
+  const password = $('#loginPass').value;
+  if (!username || !password) {
+    error.textContent = 'Digite seu usuário e sua senha.';
+    return;
+  }
   const btn = $('#loginForm button[type=submit]');
   btn.disabled = true;
   try {
@@ -478,8 +578,8 @@ async function doLogin(e) {
     const remember = rememberEl ? !!rememberEl.checked : true;
     store.set('rememberMe', remember);
     const d = await apiPost('/api/login', {
-      username: $('#loginUser').value.trim(),
-      password: $('#loginPass').value,
+      username: username,
+      password: password,
       remember: remember
     });
     me = Object.assign({}, d.user, { csrf: d.csrf || csrfToken() });
@@ -509,7 +609,7 @@ async function doLogout() {
   appState = { progress: {}, favorites: [] };
   library = [];
   renderProfileButton();
-  showLogin('Sessão encerrada.');
+  showLogin('Sessão encerrada.', true);
 }
 
 async function changePassword() {
@@ -525,7 +625,7 @@ async function changePassword() {
     appState = { progress: {}, favorites: [] };
     library = [];
     renderProfileButton();
-    showLogin('Senha alterada. Entre novamente em todos os aparelhos.');
+    showLogin('Senha alterada. Entre novamente em todos os aparelhos.', true);
   } catch (e) { toast('Erro: ' + e.message); }
 }
 
@@ -703,6 +803,7 @@ async function removeProgress(key) {
 function updateNav() {
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === ui.tab));
   $('#search').value = ui.query;
+  updateSearchClear();
 }
 
 /* ---------------- detalhes ---------------- */
@@ -710,6 +811,21 @@ function updateNav() {
 let detailItem = null;
 
 let currentDetailId = null;
+
+function updateDetailPlayButton(item, sp) {
+  const btn = $('#detailPlayBtn');
+  if (!btn || !item) return;
+  const season = seasonOf(item, sp) || (item.seasons || [])[0] || { param: item.param, name: 'Temporada 1' };
+  const progs = allProgressFor(item)
+    .filter(p => p.seasonParam === sp)
+    .sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  const prog = progs.length ? progs[0] : null;
+  const ep = (prog && prog.ep) || 1;
+  btn.setAttribute('onclick', `play('${js(item.id)}',${ep},'${js(sp)}')`);
+  btn.textContent = item.category === 'movie'
+    ? '▶ Assistir filme'
+    : (prog ? `▶ Continuar ${season.name} · Ep ${prog.ep}` : `▶ Assistir ${season.name} · Episódio 1`);
+}
 
 async function openDetail(id, preferredParam) {
   await loadState();   // pega o progresso mais recente salvo pelos outros aparelhos
@@ -727,22 +843,24 @@ async function openDetail(id, preferredParam) {
     : resumeAll;
   const resumeEp = (resume && resume.ep) || 1;
   const resumeParam = hasPreferred ? preferredParam : ((resume && resume.seasonParam) || usable[0].param);
+  const resumeSeason = usable.find(s => s.param === resumeParam) || usable[0];
+  const resumeSeasonName = resumeSeason ? resumeSeason.name : 'Temporada 1';
   $('#detailBody').innerHTML = `
     <div class="detail-hero" style="--bg:url('${esc(imgUrl(item.backdrop || item.cover || '', item.host))}')">
       <div class="detail-poster">${posterHtml(item)}</div>
       <div class="detail-text">
-        <span class="pill">${item.category === 'movie' ? 'FILME' : (item.anime ? 'ANIME' : 'SÉRIE')} ${(item.langs && item.langs.length) ? ' · ' + esc(item.langs.join(' · ')) : ''}</span>
+        <span class="pill">${item.category === 'movie' ? 'FILME' : (item.anime ? 'ANIME' : 'SÉRIE')} ${(item.langs || []).some(l => normalizeSearchText(l) === 'pt' || normalizeSearchText(l) === 'pt-br') ? ' · 🇧🇷 Áudio PT' : ((item.langs && item.langs.length) ? ' · ' + esc(item.langs.join(' · ')) : '')}</span>
         <h1>${esc(titleOf(item))}</h1>
         ${item.description ? `<p class="desc">${esc(item.description)}</p>` : ''}
         <div class="detail-actions">
-          <button class="btn primary" onclick="play('${js(item.id)}', ${resumeEp}, '${js(resumeParam)}')">▶ ${resume ? 'Continuar Ep ' + resume.ep : (item.category === 'movie' ? 'Assistir filme' : 'Assistir Ep 1')}</button>
+          <button class="btn primary" id="detailPlayBtn" onclick="play('${js(item.id)}', ${resumeEp}, '${js(resumeParam)}')">▶ ${resume ? 'Continuar ' + esc(resumeSeasonName) + ' · Ep ' + resume.ep : (item.category === 'movie' ? 'Assistir filme' : 'Assistir ' + esc(resumeSeasonName) + ' · Episódio 1')}</button>
           <button class="btn" onclick="toggleFav('${js(item.id)}');if(currentDetailId)openDetail(currentDetailId);else renderGrid()">${favs.includes(item.id) ? '♥ Nos favoritos' : '♡ Favoritar'}</button>
         </div>
-        <div class="server-note">Servidor: ${esc(item.host)}</div>
+        <div class="server-note">${item.category === 'movie' ? 'Filme' : seasonCountText(item)}${item.year ? ' · ' + esc(item.year) : ''}</div>
       </div>
     </div>
     <div class="season-tabs">
-      ${item.category === 'movie' || usable.length < 2 ? '' : usable.map((s, idx) => `<button class="st ${s.param === resumeParam ? 'active' : ''}" title="${esc(s.name)}" onclick="loadEpisodes('${js(item.id)}','${js(s.param)}',this)">${esc(seasonShortLabel(s, idx))}</button>`).join('')}
+      ${item.category === 'movie' || usable.length < 2 ? '' : usable.map(s => `<button class="st ${s.param === resumeParam ? 'active' : ''}" onclick="loadEpisodes('${js(item.id)}','${js(s.param)}',this)">${esc(s.name)}</button>`).join('')}
     </div>
     <div class="episodes" id="episodeList"><div class="muted">Carregando episódios…</div></div>`;
   $('#detail').classList.add('open');
@@ -764,7 +882,9 @@ async function loadEpisodes(id, sp, btn) {
     $$('.st').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
   }
+  updateDetailPlayButton(item, sp);
   const list = $('#episodeList');
+  if (item.category === 'movie') { list.innerHTML = ''; return; }
   list.innerHTML = '<div class="muted">Carregando episódios…</div>';
   try {
     const season = (item.seasons || []).find(x => x.param === sp);
@@ -779,7 +899,7 @@ async function loadEpisodes(id, sp, btn) {
       return `<button class="ep ${p && done >= 95 ? 'watched' : ''}" onclick="play('${js(item.id)}',${e.number},'${js(sp)}')">
         <span class="epnum">${e.number}</span>
         <span class="eptitle">${esc(e.title || 'Episódio ' + e.number)}</span>
-        ${done ? `<span class="epbar"><i style="width:${done}%"></i></span><span class="eppct">${done}%</span>` : ''}
+        ${done >= 95 ? '<span class="watched-mark">✓ assistido</span>' : (done ? `<span class="epbar"><i style="width:${done}%"></i></span><span class="eppct">${done}%</span>` : '')}
         <span class="epplay">▶</span>
       </button>`;
     }).join('');
@@ -834,19 +954,25 @@ async function play(id, ep, sp) {
   if (!item) return;
   if (castState.active) castDisconnect(false);
   if (state.player && $('#player').classList.contains('open')) {
+    state.player._lyClosing = true;
     state.player.pause();
     destroyHls();
     state.player.src = ''; state.player.load();
   }
+  state.closingPlayer = false;
   closeDetail();
   $('#player').classList.add('open');
   document.body.style.overflow = 'hidden';
-  $('#videoWrap').innerHTML = `<div class="loader">Carregando episódio ${ep}…</div>`;
+  const resumeEarly = appState.progress[progressKey(item.id, sp, ep)];
+  const resumeText = resumeEarly && resumeEarly.time > 5 ? ` · Voltando de ${fmtTime(resumeEarly.time)}` : '';
+  $('#videoWrap').innerHTML = `<div class="loader"><span class="spinner" aria-hidden="true"></span>Carregando…${resumeText}</div>`;
   $('#playerTitle').textContent = titleOf(item) + (item.category === 'movie' ? '' : ` • Ep ${ep}`);
   const seasonInfo = seasonOf(item, sp);
   const playHost = (seasonInfo && seasonInfo.host) || item.host;
-  $('#playerSub').textContent = ((seasonInfo && seasonInfo.name) || '') + ' · ' + playHost;
+  $('#playerSub').textContent = (seasonInfo && seasonInfo.name) || '';
   state.item = item; state.ep = ep; state.seasonParam = sp;
+  const sideBox = $('#sideList');
+  if (sideBox) sideBox.innerHTML = '<div class="muted" style="padding:14px">Carregando episódios…</div>';
 
   try {
     const isMovie = item.category === 'movie' ? '&movie=1' : '';
@@ -868,13 +994,14 @@ async function play(id, ep, sp) {
     state.seasons = epsData.seasons || item.seasons || [];
     renderPlayerList();
 
-    const savedQ = store.get('quality', '720p');
-    state.quality = state.sources.some(s => s.label === savedQ) ? savedQ : state.sources[0].label;
+    const savedQ = store.get('quality', null);
+    state.quality = savedQ && state.sources.some(s => s.label === savedQ) ? savedQ : state.sources[0].label;
     $('#videoWrap').innerHTML = `<video id="video" playsinline controls controlsList="nofullscreen"></video>
-      <button class="video-next" id="videoNext" title="Pular créditos (N)" onclick="nextEpisode()">⏭ Próximo <small></small></button>`;
+      <button class="video-next" id="videoNext" title="Pular créditos (N)" onclick="nextEpisode()">⏭ Próximo <small></small></button>
+      <div class="player-loading" id="playerLoading"><span class="spinner" aria-hidden="true"></span>Carregando…</div>`;
     const v = $('#video');
     state.player = v;
-    attachStream(v, '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === state.quality).url) + '&host=' + encodeURIComponent(item.host));
+    attachStream(v, '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === state.quality).url) + '&host=' + encodeURIComponent(playHost));
     setupSubtitles(v);
     setupProgress(v);
     setupFloatingNext(v);
@@ -890,14 +1017,20 @@ async function play(id, ep, sp) {
     v.addEventListener('loadedmetadata', () => {
       if (v.paused) v.play().catch(() => {});
     }, { once: true });
+    v.addEventListener('loadedmetadata', () => {
+      const loadingEl = $('#playerLoading');
+      if (loadingEl) loadingEl.remove();
+    }, { once: true });
     v.addEventListener('error', () => {
-      const code = v.error && v.error.code;
-      if (code) toast('Este aparelho não conseguiu abrir o vídeo (erro ' + code + ').');
+      if (v._lyClosing || state.closingPlayer || state.player !== v) return;
+      const loadingEl = $('#playerLoading');
+      if (loadingEl) loadingEl.remove();
+      toast('Não consegui carregar. Tente de novo.');
     });
     syncPlayerLayout();
     await v.play().catch(() => {});
   } catch (e) {
-    $('#videoWrap').innerHTML = `<div class="empty">Não foi possível carregar: ${esc(e.message)}<br><button class="btn" onclick="play('${js(item.id)}',${ep},'${js(sp)}')">Tentar novamente</button></div>`;
+    $('#videoWrap').innerHTML = `<div class="empty">Não consegui carregar. Tente de novo.<br><button class="btn" onclick="play('${js(item.id)}',${ep},'${js(sp)}')">Tentar novamente</button></div>`;
   }
 }
 
@@ -1056,6 +1189,8 @@ function setupProgress(v) {
 }
 
 function closePlayer(saveOnly = false) {
+  state.closingPlayer = true;
+  if (state.player) state.player._lyClosing = true;
   const wasCasting = castState.active;
   if (wasCasting) castDisconnect(false);
   if (!saveOnly && !wasCasting && state.saveNow) state.saveNow(true).catch(() => {});
@@ -1502,7 +1637,9 @@ function setQuality(val) {
   }
   const at = v.currentTime || 0;
   const playing = !v.paused;
-  attachStream(v, '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === val).url) + '&host=' + encodeURIComponent(state.item.host));
+  const seasonInfo = seasonOf(state.item, state.seasonParam);
+  const qHost = (seasonInfo && seasonInfo.host) || state.item.host;
+  attachStream(v, '/media?url=' + encodeURIComponent(state.sources.find(s => s.label === val).url) + '&host=' + encodeURIComponent(qHost));
   setupSubtitles(v);  // <track> some ao trocar a fonte: readiciona e reaplica PT.
   v.addEventListener('loadedmetadata', () => { v.currentTime = at; if (playing) v.play(); }, { once: true });
   toast('Qualidade: ' + val);
@@ -1523,20 +1660,25 @@ function renderPlayerList() {
       <select id="sideSeason" onchange="switchSeason(this.value)">
         ${seasons.map(s => `<option value="${esc(s.param)}" ${s.param === state.seasonParam ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
       </select>
-      <label class="autonext"><input type="checkbox" id="autoNext" onchange="store.set('autoNext',this.checked)" checked> autopróximo</label>
+      <label class="autonext"><input type="checkbox" id="autoNext" onchange="store.set('autoNext',this.checked)" checked> Próximo episódio automático</label>
     </div>
-    <div class="episodes side">${state.episodes.map(e => `<button class="ep ${e.number === state.ep ? 'active' : ''} ${pctForKey(progressKey(state.item.id, state.seasonParam, e.number)) ? 'watched' : ''}" onclick="play('${js(state.item.id)}',${e.number},'${js(state.seasonParam)}')">
-        <span class="epnum">${e.number}</span><span class="eptitle">${esc(e.title || 'Episódio ' + e.number)}</span><span class="epplay">▶</span>
-      </button>`).join('')}</div>`;
+    <div class="episodes side">${state.episodes.map(e => {
+      const prog = pctForKey(progressKey(state.item.id, state.seasonParam, e.number));
+      const done = prog && prog.time > 5 && prog.duration ? Math.min(100, Math.round(prog.time / prog.duration * 100)) : 0;
+      return `<button class="ep ${e.number === state.ep ? 'active' : ''} ${done >= 95 ? 'watched' : ''}" onclick="play('${js(state.item.id)}',${e.number},'${js(state.seasonParam)}')">
+        <span class="epnum">${e.number}</span><span class="eptitle">${esc(e.title || 'Episódio ' + e.number)}</span>${done >= 95 ? '<span class="watched-mark">✓ assistido</span>' : (done ? `<span class="eppct">${done}%</span>` : '')}<span class="epplay">▶</span>
+      </button>`;
+    }).join('')}</div>`;
   const cb = $('#autoNext');
   if (cb) cb.checked = store.get('autoNext', true);
 }
 
 async function switchSeason(sp) {
   const item = state.item;
-  const d = await api(`/api/episodes?host=${encodeURIComponent(item.host)}&param=${encodeURIComponent(sp)}`);
-  state.seasonParam = sp;
   const season = (state.item.seasons || []).find(s => s.param === sp);
+  const seasonHost = (season && season.host) || item.host;
+  const d = await api(`/api/episodes?host=${encodeURIComponent(seasonHost)}&param=${encodeURIComponent(sp)}`);
+  state.seasonParam = sp;
   const count = (season && season.episodes) || 1;
   state.episodes = d.episodes.length ? d.episodes
     : Array.from({ length: Math.min(count, 500) }, (_, i) => ({ number: i + 1, title: 'Episódio ' + (i + 1) }));
@@ -1591,6 +1733,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!e.target.closest('.profile-wrap')) $('#profileMenu').classList.remove('open');
   });
   $('#loginForm').addEventListener('submit', doLogin);
+  $('#togglePass').onclick = e => {
+    const input = $('#loginPass');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    e.currentTarget.textContent = show ? 'Ocultar' : 'Mostrar';
+  };
   $('#closeAdmin').onclick = closeAdmin;
   $('#createUserForm').addEventListener('submit', createUser);
   $('#adminUsers').addEventListener('click', adminAction);
@@ -1601,15 +1749,33 @@ document.addEventListener('DOMContentLoaded', () => {
   let searchTimer;
   $('#search').addEventListener('input', e => {
     ui.query = e.target.value;
+    updateSearchClear();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(renderGrid, ui.tab === 'explore' ? 450 : 0);
   });
+  $('#searchClear').onclick = clearSearch;
+  const sortSel = $('#sortSel');
+  if (sortSel) {
+    sortSel.value = ui.sort || 'az';
+    sortSel.onchange = e => {
+      ui.sort = e.target.value;
+      store.set('sort', ui.sort);
+      renderGrid();
+    };
+  }
+  const backTop = $('#backTop');
+  if (backTop) {
+    backTop.onclick = () => window.scrollTo(0, 0);
+    window.addEventListener('scroll', () => {
+      backTop.classList.toggle('hide', window.scrollY < 600);
+    }, { passive: true });
+  }
   $('#reloadBtn').onclick = () => { ui.query = ''; loadLibrary(true); toast('Recarregando links.txt…'); };
-  $('#ptBtn').classList.toggle('on', filterPt);
+  updatePtButton();
   $('#ptBtn').onclick = () => {
     filterPt = !filterPt;
     store.set('filterPt', filterPt);
-    $('#ptBtn').classList.toggle('on', filterPt);
+    updatePtButton();
     renderGrid();
   };
   $('#mobileBtn').onclick = toggleMobileMode;
@@ -1622,7 +1788,14 @@ document.addEventListener('DOMContentLoaded', () => {
     if (e.key === 'Enter') { e.preventDefault(); quickAddLink(); }
   });
   $('#closeDetail').onclick = closeDetail;
+  $('#detail').addEventListener('click', e => {
+    if (e.target.id === 'detail') closeDetail();
+  });
   $('#closePlayer').onclick = () => closePlayer(false);
+  $('#backPlayerBtn').onclick = () => closePlayer(false);
+  $('#retryLoadBtn').onclick = () => {
+    if (state.item) play(state.item.id, state.ep, state.seasonParam);
+  };
   $('#prevEp').onclick = prevEpisode;
   $('#nextEp').onclick = nextEpisode;
   $('#fullscreenBtn').onclick = toggleFullscreen;

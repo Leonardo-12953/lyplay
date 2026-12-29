@@ -1160,6 +1160,24 @@ def page_meta(host, param):
     return cached(key, 40 * 60, load)
 
 
+def _source_rank_label(code):
+    """Qualidade legivel e prioridade (menor = entra primeiro) por definicao da origem."""
+    c = str(code or "").strip().upper()
+    if c in ("GROOT_FHD", "GROOT_HD", "FHD", "HD"):
+        return 0, "1080p"
+    if c == "GROOT_SD":
+        return 1, "720p"
+    if c == "GROOT_LD":
+        return 2, "540p"
+    if c == "GROOT_FD":
+        return 3, "360p"
+    if c.isdigit():
+        n = int(c)
+        rank = 0 if n >= 1080 else 1 if n >= 720 else 2 if n >= 540 else 3
+        return rank, f"{n}p"
+    return 9, (str(code).strip() if code else "auto")
+
+
 def build_episode(host, param, ep, is_movie=False, fresh=False):
     """Busca no site os dados do episodio e devolve fontes/legendas."""
     host = netguard.validate_host(host, "source")
@@ -1176,7 +1194,6 @@ def build_episode(host, param, ep, is_movie=False, fresh=False):
         netguard.learn_from_text(text)
         p = parse_next_data(text)
         sources = []
-        order = {"GROOT_SD": 0, "GROOT_LD": 1, "GROOT_FD": 2}
         for m in p.get("mediaInfoList") or []:
             u = m.get("mediaUrl")
             if not u:
@@ -1186,8 +1203,8 @@ def build_episode(host, param, ep, is_movie=False, fresh=False):
             except ValueError:
                 continue
             code = m.get("currentDefinition") or ""
-            label = {"GROOT_SD": "720p", "GROOT_LD": "540p", "GROOT_FD": "360p"}.get(code, code or "auto")
-            sources.append({"url": u, "label": label, "rank": order.get(code, 9)})
+            rank, label = _source_rank_label(code)
+            sources.append({"url": u, "label": label, "rank": rank})
         sources.sort(key=lambda x: x["rank"])
         ev = None
         for e in p.get("episodeVo") or []:

@@ -345,6 +345,28 @@ class LYPlayTests(unittest.TestCase):
         self.assertEqual([v["param"] for v in meta["variants"]], ["serie-pt"])
         self.assertEqual(meta["variants"][0]["lang"], "pt")
 
+    def test_build_episode_mapeia_1080p_com_prioridade(self):
+        def entry(code, name):
+            return {"mediaUrl": f"https://site.teste/{name}.m3u8", "currentDefinition": code}
+
+        page = {"props": {"pageProps": {
+            "mediaInfoList": [
+                entry("GROOT_FD", "360"),
+                entry("GROOT_SD", "720"),
+                entry("GROOT_FHD", "1080"),
+                entry("GROOT_LD", "540"),
+            ],
+            "episodeVo": [{"seriesNo": 1, "subtitlingList": []}],
+        }}}
+        html = ('<script id="__NEXT_DATA__" type="application/json">'
+                + json.dumps(page) + '</script>').encode()
+        with patch.object(server, "get_source", return_value=(html, {})), \
+             patch.object(netguard, "_resolve",
+                          return_value=[ipaddress.ip_address("93.184.216.34")]):
+            data = server.build_episode("site.teste", "serie-1", 1, False, fresh=True)
+        self.assertEqual([s["label"] for s in data["sources"]],
+                         ["1080p", "720p", "540p", "360p"])
+
     def test_group_library_items_agrupa_temporadas_e_separa_spinoff(self):
         def item(id_, title, param, seasons, parent=None, variant=None, category="series"):
             return {"id": id_, "title": title, "rawName": title, "category": category,
