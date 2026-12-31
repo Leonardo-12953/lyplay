@@ -5,6 +5,7 @@ Sem dependencias externas para uso local: python3 server.py
 Para producao: gunicorn --workers 2 --threads 8 --bind 127.0.0.1:8000 wsgi:application
 """
 import hashlib
+import io
 import ipaddress
 import json
 import mimetypes
@@ -624,8 +625,9 @@ def _is_rate_limit_error(e):
     return "1015" in body or "rate limit" in body or "too many requests" in body
 
 
-def _fetch_meta_polite(url):
-    host = netguard.normalize_host(urllib.parse.urlparse(url).netloc)
+def _polite_fetch(host, fn):
+    """Executa fn() respeitando concorrencia/espacamento/cooldown por host."""
+    host = netguard.normalize_host(host)
     if _host_in_cooldown(host):
         raise ValueError("host em cooldown por rate limit")
     with _host_fetch_semaphore(host):
@@ -633,7 +635,7 @@ def _fetch_meta_polite(url):
             raise ValueError("host em cooldown por rate limit")
         _wait_host_turn(host)
         try:
-            return meta_from_page(url)
+            return fn()
         except Exception as e:
             if _is_rate_limit_error(e):
                 try:
@@ -644,6 +646,11 @@ def _fetch_meta_polite(url):
                 print("rate limit em fonte; host em cooldown nesta remontagem",
                       file=sys.stderr)
             raise
+
+
+def _fetch_meta_polite(url):
+    host = netguard.normalize_host(urllib.parse.urlparse(url).netloc)
+    return _polite_fetch(host, lambda: meta_from_page(url))
 
 
 def _meta_cached(url):
@@ -777,7 +784,15 @@ def unique_hosts():
 
 def public_items(items):
     """O catálogo do navegador nao precisa da URL bruta da pagina de origem."""
-    return [{k: v for k, v in item.items() if k != "sourceUrl"} for item in items]
+    out = []
+    for item in items or []:
+        pub = {k: v for k, v in item.items() if k != "sourceUrl"}
+        cover_url = item.get("cover") or item.get("backdrop") or ""
+        if cover_url:
+            pub["coverId"] = _cover_hash(cover_url)
+            _register_cover(cover_url, item.get("host") or "")
+        out.append(pub)
+    return out
 
 
 def _base_title(title):
@@ -900,6 +915,393 @@ def group_library_items(items):
     return grouped
 
 
+# ---------------- cache persistente de capas ----------------
+# Capas (posteres) sao servidas por /covers/<hash>/<card|full>, autenticado.
+# O hash e da URL atual da capa: se a capa mudar na origem, o hash muda e a
+# imagem nova entra. Arquivados em <LYPLAY_DATA_DIR>/covers, fora do Git.
+COVER_CACHE_TTL = 30 * 86400
+COVER_CACHE_MAX_BYTES = bytecache.env_bytes(
+    "LYPLAY_COVER_CACHE_MAX_BYTES", 500 * 1024 * 1024, minimum=10 * 1024 * 1024)
+COVER_MAX_DOWNLOAD_BYTES = 5_000_000
+COVER_CARD_MAX_WIDTH = 400
+_cover_registry = {}
+_cover_registry_loaded = False
+_cover_registry_lock = threading.RLock()
+_cover_locks = {}
+_cover_locks_lock = threading.Lock()
+_cover_warm_lock = threading.Lock()
+_cover_warm_thread = None
+_cover_warm_generation = 0
+
+
+def _covers_dir():
+    path = storage.path("covers")
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except Exception:
+        pass
+    return path
+
+
+def _cover_hash(url):
+    normalized = str(url or "").strip()
+    if normalized.startswith("//"):
+        normalized = "https:" + normalized
+    return hashlib.sha256(normalized.encode("utf-8", "ignore")).hexdigest()[:40]
+
+
+def _cover_meta_path(cover_id):
+    return _covers_dir() / f"{cover_id}.meta.json"
+
+
+def _read_cover_meta(cover_id):
+    try:
+        data = json.loads(_cover_meta_path(cover_id).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) and data.get("url") else None
+
+
+def _load_cover_registry_locked():
+    global _cover_registry_loaded
+    if _cover_registry_loaded:
+        return
+    _cover_registry_loaded = True
+    try:
+        for meta_path in _covers_dir().glob("*.meta.json"):
+            try:
+                data = json.loads(meta_path.read_text(encoding="utf-8"))
+                cover_id = meta_path.name[:-len(".meta.json")]
+                if data.get("url"):
+                    _cover_registry[cover_id] = {
+                        "url": data["url"], "host": data.get("source_host") or ""}
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
+def _register_cover(url, source_host=""):
+    url = str(url or "").strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    if not url.lower().startswith(("http://", "https://")):
+        return ""
+    cover_id = _cover_hash(url)
+    # O host da capa/CDN passa a ser permitido pelo netguard neste processo
+    # (a biblioteca e a fonte de confianca dessas URLs).
+    try:
+        netguard.learn_from_text(url)
+    except Exception:
+        pass
+    with _cover_registry_lock:
+        _load_cover_registry_locked()
+        entry = _cover_registry.get(cover_id)
+        if entry is None:
+            _cover_registry[cover_id] = {"url": url, "host": source_host or ""}
+        elif source_host and not entry.get("host"):
+            entry["host"] = source_host
+    # Stub persistente: outro worker (ou um reinicio) encontra a URL pelo
+    # hash mesmo antes da primeira busca; fetched_at=0 forca o fetch.
+    try:
+        meta_path = _cover_meta_path(cover_id)
+        if not meta_path.exists():
+            storage.atomic_write_json(meta_path, {
+                "url": url, "source_host": source_host or "",
+                "fetched_at": 0, "variants": {},
+            })
+    except Exception:
+        pass
+    return cover_id
+
+
+def _lookup_cover_entry(cover_id):
+    with _cover_registry_lock:
+        _load_cover_registry_locked()
+        entry = _cover_registry.get(cover_id)
+        if entry:
+            return entry
+    meta = _read_cover_meta(cover_id)
+    if meta:
+        entry = {"url": meta["url"], "host": meta.get("source_host") or ""}
+        with _cover_registry_lock:
+            _cover_registry[cover_id] = entry
+        return entry
+    return None
+
+
+def _cover_lock(cover_id):
+    with _cover_locks_lock:
+        lock = _cover_locks.get(cover_id)
+        if lock is None:
+            lock = threading.Lock()
+            _cover_locks[cover_id] = lock
+        return lock
+
+
+def _image_signature_ext(data):
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg", "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png", "image/png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif", "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis"):
+        return ".avif", "image/avif"
+    return None
+
+
+def _make_card_thumb(data):
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    try:
+        Image.MAX_IMAGE_PIXELS = 30_000_000
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        if img.width * img.height > 30_000_000:
+            return None
+        if (img.format or "").upper() not in ("JPEG", "PNG", "WEBP", "GIF"):
+            return None
+        thumb = img.copy()
+        thumb.thumbnail((COVER_CARD_MAX_WIDTH, COVER_CARD_MAX_WIDTH))
+        if thumb.mode in ("RGBA", "LA", "P"):
+            rgba = thumb.convert("RGBA")
+            background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            background.alpha_composite(rgba)
+            thumb = background.convert("RGB")
+        elif thumb.mode != "RGB":
+            thumb = thumb.convert("RGB")
+        out = io.BytesIO()
+        try:
+            thumb.save(out, "WEBP", quality=75, method=4)
+            return out.getvalue(), ".webp", "image/webp"
+        except Exception:
+            out = io.BytesIO()
+            thumb.save(out, "JPEG", quality=75, optimize=True)
+            return out.getvalue(), ".jpg", "image/jpeg"
+    except Exception:
+        return None
+
+
+def _evict_cover_cache(exclude=""):
+    try:
+        covers_dir = _covers_dir()
+        files = [p for p in covers_dir.iterdir() if p.is_file()]
+        total = sum(p.stat().st_size for p in files)
+        if total <= COVER_CACHE_MAX_BYTES:
+            return
+        metas = []
+        for meta_path in covers_dir.glob("*.meta.json"):
+            try:
+                data = json.loads(meta_path.read_text(encoding="utf-8"))
+                cover_id = meta_path.name[:-len(".meta.json")]
+                metas.append((float(data.get("fetched_at") or 0), cover_id))
+            except Exception:
+                continue
+        for _fetched_at, cover_id in sorted(metas):
+            if total <= COVER_CACHE_MAX_BYTES:
+                break
+            if cover_id == exclude:
+                continue
+            for path in covers_dir.glob(f"{cover_id}.*"):
+                try:
+                    total -= path.stat().st_size
+                    path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            with _cover_registry_lock:
+                _cover_registry.pop(cover_id, None)
+    except Exception:
+        pass
+
+
+def _cover_cached_data(cover_id, variant, allow_stale=False):
+    meta = _read_cover_meta(cover_id)
+    if not meta:
+        return None
+    if not allow_stale and time.time() - float(meta.get("fetched_at") or 0) >= COVER_CACHE_TTL:
+        return None
+    info = (meta.get("variants") or {}).get(variant) or {}
+    ext = info.get("ext") or ""
+    if ext not in (".jpg", ".png", ".webp", ".gif", ".avif"):
+        return None
+    path = _covers_dir() / f"{cover_id}.{variant}{ext}"
+    if not path.exists():
+        return None
+    return path.read_bytes(), info.get("ctype") or "image/jpeg", info.get("etag") or ""
+
+
+def _fetch_cover(cover_id, variant):
+    entry = _lookup_cover_entry(cover_id)
+    if not entry:
+        raise LookupError("capa desconhecida")
+    url = entry["url"]
+    source_host = entry.get("host") or urllib.parse.urlparse(url).netloc
+    try:
+        netguard.learn_from_text(url)
+    except Exception:
+        pass
+    hit = _cover_cached_data(cover_id, variant, allow_stale=False)
+    if hit:
+        return hit
+    with _cover_lock(cover_id):
+        hit = _cover_cached_data(cover_id, variant, allow_stale=False)
+        if hit:
+            return hit
+        try:
+            headers = _headers()
+            headers.update({
+                "Referer": f"https://{source_host}/", "Origin": f"https://{source_host}",
+                "Accept": "image/avif,image/webp,image/png,image/jpeg,*/*",
+            })
+            fetch_url = urllib.parse.quote(
+                url, safe=":/?#[]@!$&'()*+,;=%")
+            data, resp_headers, _t = _polite_fetch(
+                source_host,
+                lambda: netguard.get(fetch_url, timeout=10, headers=headers,
+                                     purpose="asset",
+                                     max_bytes=COVER_MAX_DOWNLOAD_BYTES))
+            ctype_hdr = ""
+            try:
+                ctype_hdr = str(resp_headers.get("Content-Type", "")).split(";")[0].strip().lower()
+            except Exception:
+                ctype_hdr = ""
+            sig = _image_signature_ext(data)
+            if sig is None or (ctype_hdr and ctype_hdr not in IMAGE_TYPES
+                               and not ctype_hdr.startswith("image/")):
+                raise ValueError("resposta nao e imagem valida")
+            full_ext, full_ctype = sig
+            thumb = _make_card_thumb(data)
+            if thumb:
+                card_data, card_ext, card_ctype = thumb
+            else:
+                card_data, card_ext, card_ctype = data, full_ext, full_ctype
+            covers_dir = _covers_dir()
+            storage.atomic_write_bytes(covers_dir / f"{cover_id}.full{full_ext}", data)
+            storage.atomic_write_bytes(covers_dir / f"{cover_id}.card{card_ext}", card_data)
+            meta = {
+                "url": url,
+                "source_host": source_host,
+                "fetched_at": time.time(),
+                "content_type": full_ctype,
+                "variants": {
+                    "full": {"ext": full_ext, "ctype": full_ctype,
+                             "etag": '"' + hashlib.sha256(data).hexdigest()[:32] + '"'},
+                    "card": {"ext": card_ext, "ctype": card_ctype,
+                             "etag": '"' + hashlib.sha256(card_data).hexdigest()[:32] + '"'},
+                },
+            }
+            storage.atomic_write_json(_cover_meta_path(cover_id), meta)
+            with _cover_registry_lock:
+                _cover_registry[cover_id] = {"url": url, "host": source_host}
+            _evict_cover_cache(exclude=cover_id)
+            chosen = meta["variants"][variant]
+            payload = data if variant == "full" else card_data
+            return payload, chosen["ctype"], chosen["etag"]
+        except Exception:
+            stale = _cover_cached_data(cover_id, variant, allow_stale=True)
+            if stale:
+                return stale
+            raise
+
+
+def serve_cover(handler, path):
+    parts = [x for x in path.split("/") if x]
+    if len(parts) != 3 or parts[2] not in ("card", "full") or not re.fullmatch(r"[0-9a-f]{40}", parts[1]):
+        return handler.deny(404, "Imagem nao encontrada")
+    session = auth.current_session(handler)
+    if not session:
+        return handler.deny(401, "Entre na sua conta")
+    cover_id, variant = parts[1], parts[2]
+    try:
+        data, ctype, etag = _fetch_cover(cover_id, variant)
+    except LookupError:
+        return handler.deny(404, "Imagem nao encontrada")
+    except Exception:
+        return handler.deny(502, "Não foi possível carregar a imagem.")
+    if etag and handler.headers.get("If-None-Match") == etag:
+        handler.send_response(304)
+        handler.send_header("Cache-Control", "private, max-age=2592000")
+        handler.send_header("ETag", etag)
+        handler.end_headers()
+        return
+    handler.send_response(200)
+    handler.send_header("Content-Type", ctype)
+    handler.send_header("Cache-Control", "private, max-age=2592000")
+    if etag:
+        handler.send_header("ETag", etag)
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    if handler.command != "HEAD":
+        handler.wfile.write(data)
+
+
+def _start_cover_warming(items):
+    if os.environ.get("LYPLAY_COVER_WARMING", "1") == "0":
+        return
+    priority_ids = set()
+    try:
+        for state_path in storage.path("state").glob("*.json"):
+            try:
+                state_data = json.loads(state_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for fid in state_data.get("favorites") or []:
+                priority_ids.add(str(fid))
+            for entry in (state_data.get("progress") or {}).values():
+                if isinstance(entry, dict):
+                    if entry.get("itemId"):
+                        priority_ids.add(str(entry["itemId"]))
+                    if entry.get("parentId"):
+                        priority_ids.add(str(entry["parentId"]))
+    except Exception:
+        pass
+
+    def priority(item):
+        ids = {str(item.get("id"))} | {str(x) for x in (item.get("ids") or [])}
+        return (0 if ids & priority_ids else 1,
+                str(item.get("title") or "").casefold())
+
+    queue = []
+    seen = set()
+    for item in sorted(items or [], key=priority):
+        url = item.get("cover") or item.get("backdrop") or ""
+        if not url:
+            continue
+        cover_id = _register_cover(url, item.get("host") or "")
+        if cover_id and cover_id not in seen:
+            seen.add(cover_id)
+            queue.append(cover_id)
+    if not queue:
+        return
+    global _cover_warm_thread, _cover_warm_generation
+    with _cover_warm_lock:
+        if _cover_warm_thread is not None and _cover_warm_thread.is_alive():
+            return
+        _cover_warm_generation += 1
+        generation = _cover_warm_generation
+
+    def worker():
+        for cover_id in queue:
+            with _cover_warm_lock:
+                if generation != _cover_warm_generation:
+                    return
+            try:
+                _fetch_cover(cover_id, "card")
+            except Exception:
+                continue
+
+    thread = threading.Thread(target=worker, daemon=True, name="cover-warming")
+    with _cover_warm_lock:
+        _cover_warm_thread = thread
+    thread.start()
+
+
 def _links_fingerprint():
     joined = "\n".join(read_links())
     return hashlib.sha256(joined.encode("utf-8", "ignore")).hexdigest()
@@ -1013,6 +1415,7 @@ def _fresh_library_items():
                   file=sys.stderr)
     if items and any(not i.get("unavailable") for i in items):
         _save_library_cache(items)
+    _start_cover_warming(items)
     return items
 
 
@@ -1051,6 +1454,7 @@ def library_items():
         saved_at, items = cached
         if time.time() - saved_at > LIBRARY_CACHE_REFRESH_TTL:
             _start_library_refresh()
+        _start_cover_warming(items)
         return items
     return _fresh_library_items()
 
@@ -1684,6 +2088,8 @@ class Handler(BaseHTTPRequestHandler):
         # duracao. O token NAO abre /api/* nem /image.
         cast_token = str((q.get("cast") or [""])[0])
         cast_ok = bool(cast_token) and bool(auth.verify_cast_token(cast_token))
+        if path.startswith("/covers/"):
+            return serve_cover(self, path)
         if path == "/media":
             session = auth.current_session(self)
             if not session and not cast_ok:

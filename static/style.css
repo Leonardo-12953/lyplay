@@ -393,9 +393,8 @@ body { font-size: 16px; }
 .poster-fallback {
   position: absolute; inset: 0; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical;
   overflow: hidden; align-items: center; justify-content: center; text-align: center;
-  font-size: 15px; line-height: 1.35; font-weight: 700; color: #cfd6e8; padding: 14px;
-  background: linear-gradient(140deg, #283350, #121622); background-size: 200% 200%;
-  animation: posterShimmer 1.8s ease-in-out infinite;
+  font-size: 13px; line-height: 1.35; font-weight: 600; color: #8d96ad; padding: 14px;
+  background: linear-gradient(140deg, #1a2030, #121622);
 }
 @keyframes posterShimmer { 0% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } 100% { background-position: 0% 50%; } }
 .card img, .detail-poster img, .continue-poster img { opacity: 0; transition: opacity .3s, transform .35s; }

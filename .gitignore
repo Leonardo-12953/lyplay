@@ -8,6 +8,7 @@ state.json
 backups/
 backup_lyplay/
 library-cache.json
+covers/
 .lyplay.lock
 tv_cache/
 data/

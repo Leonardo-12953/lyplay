@@ -339,7 +339,7 @@ function renderContinue() {
     const season = seasonOf(item, p.seasonParam);
     return `<article class="continue-card" onclick="openDetail('${js(item.id)}')">
       <div class="continue-poster">
-        ${posterHtml(item)}
+        ${posterHtml(item, false, true)}
         <button class="playmini" onclick="event.stopPropagation();play('${js(item.id)}', ${p.ep}, '${js(p.seasonParam || "")}')">\u25B6</button>
       </div>
       <div class="continue-info">
@@ -357,11 +357,21 @@ function imgUrl(src, host = "") {
   if (host) url += "&host=" + encodeURIComponent(host);
   return url;
 }
-function posterHtml(item, big = false) {
-  const src = imgUrl(item.cover || item.backdrop, item.host);
+function coverError(img) {
+  if (!img.dataset.retried) {
+    img.dataset.retried = "1";
+    img.src = img.src + (img.src.includes("?") ? "&" : "?") + "retry=1";
+    return;
+  }
+  img.style.display = "none";
+}
+function posterHtml(item, big = false, prio = false) {
   const fallback = `<span class="poster-fallback">${esc(titleOf(item))}</span>`;
+  const src = item.coverId ? "/covers/" + item.coverId + (big ? "/full" : "/card") : imgUrl(item.cover || item.backdrop, item.host);
   if (!src) return fallback;
-  return `${fallback}<img src="${esc(src)}" alt="" loading="lazy" onload="this.classList.add('loaded')" onerror="this.onerror=null;this.style.display='none';">`;
+  const loading = prio || big ? "eager" : "lazy";
+  const fetchprio = prio ? ' fetchpriority="high"' : "";
+  return `${fallback}<img src="${esc(src)}" alt="" loading="${loading}" decoding="async"${fetchprio} onload="this.classList.add('loaded')" onerror="coverError(this)">`;
 }
 let filterPt = store.get("filterPt", false);
 function updatePtButton() {
@@ -404,6 +414,7 @@ function renderGrid() {
   return __async(this, null, function* () {
     if (ui.tab === "explore") return renderExplore();
     $("#exploreHelp").classList.add("hide");
+    if (ui.tab !== "home" || ui.query.trim()) $("#continueSection").classList.add("hide");
     const favs = appState.favorites;
     let items = library;
     if (ui.tab === "anime") items = items.filter((i) => i.category === "series" && i.anime);
@@ -427,13 +438,13 @@ function renderGrid() {
     }
     $("#resultCount").textContent = `${items.length} t\xEDtulo${items.length === 1 ? "" : "s"}` + (filterPt ? " \xB7 s\xF3 \xE1udio PT" : "");
     const emptyMsg = q ? `<div class="empty">Nada encontrado para “${esc(ui.query.trim())}”.<br><button class="btn" onclick="clearSearch()">Limpar busca</button></div>` : `<div class="empty">Nada aqui ainda.</div>`;
-    $("#grid").innerHTML = items.map((item) => {
+    $("#grid").innerHTML = items.map((item, idx) => {
       const p = allProgressFor(item).sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
       const wantedEntry = wantedSeason ? seasonByNumber(item, wantedSeason.number) : null;
       const wantedParam = wantedEntry ? wantedEntry.param : "";
       return `<article class="card" onclick="openDetail('${js(item.id)}'${wantedParam ? `,'${js(wantedParam)}'` : ''})">
       <div class="poster">
-        ${posterHtml(item)}
+        ${posterHtml(item, false, idx < 12)}
         <span class="badge">${item.category === "movie" ? "FILME" : item.anime ? "ANIME" : "S\xC9RIE"}</span>
         ${(item.langs || []).some((l) => normalizeSearchText(l) === "pt" || normalizeSearchText(l) === "pt-br") ? `<span class="lang">🇧🇷 Áudio PT</span>` : ((item.langs || []).length ? `<span class="lang">${esc(item.langs.slice(0, 2).join(" \xB7 "))}</span>` : "")}
         <button class="fav ${favs.includes(item.id) ? "on" : ""}" title="Favorito" aria-label="Favoritar" aria-pressed="${favs.includes(item.id)}" onclick="event.stopPropagation();toggleFav('${js(item.id)}')">${favs.includes(item.id) ? "♥" : "♡"}</button>
@@ -861,7 +872,7 @@ function openDetail(id, preferredParam) {
     const resumeSeasonName = resumeSeason ? resumeSeason.name : "Temporada 1";
     $("#detailBody").innerHTML = `
     <div class="detail-hero" style="--bg:url('${esc(imgUrl(item.backdrop || item.cover || "", item.host))}')">
-      <div class="detail-poster">${posterHtml(item)}</div>
+      <div class="detail-poster">${posterHtml(item, true)}</div>
       <div class="detail-text">
         <span class="pill">${item.category === "movie" ? "FILME" : item.anime ? "ANIME" : "S\xC9RIE"} ${(item.langs || []).some((l) => normalizeSearchText(l) === "pt" || normalizeSearchText(l) === "pt-br") ? " \xB7 🇧🇷 Áudio PT" : (item.langs && item.langs.length ? " \xB7 " + esc(item.langs.join(" \xB7 ")) : "")}</span>
         <h1>${esc(titleOf(item))}</h1>
@@ -1358,6 +1369,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $$(".tab").forEach((b) => b.onclick = () => {
     if ($("#detail").classList.contains("open")) closeDetail();
     ui.tab = b.dataset.tab;
+    renderContinue();
     renderGrid();
     updateNav();
   });

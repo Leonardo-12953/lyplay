@@ -520,6 +520,101 @@ class LYPlayTests(unittest.TestCase):
         self.assertEqual(len(by_title["Obra 0"]["seasons"]), 2)
         self.assertEqual(len(by_title["Obra 1"]["seasons"]), 2)
 
+    _PNG_1PX = None
+
+    def _png_bytes(self):
+        import base64
+        return base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+
+    def _cleanup_cover(self, cover_id, host):
+        server._host_last_start.pop(host, None)
+        server._host_cooldown_until.pop(host, None)
+        server._host_fetch_semaphores.pop(host, None)
+        with server._cover_registry_lock:
+            server._cover_registry.pop(cover_id, None)
+        covers = server.storage.path("covers")
+        for path in covers.glob(f"{cover_id}.*"):
+            path.unlink(missing_ok=True)
+
+    def test_cover_cache_hit_etag_304_e_headers(self):
+        url = "https://site.teste/covers/poster-etag.png"
+        cover_id = server._register_cover(url, "site.teste")
+        calls = []
+
+        def fake_get(u, timeout=10, headers=None, purpose="asset", max_bytes=None):
+            calls.append(u)
+            return self._png_bytes(), {"Content-Type": "image/png"}, u
+
+        guest = self.guest()
+        try:
+            with patch.object(netguard, "get", side_effect=fake_get):
+                status, headers, _data = guest.request("GET", f"/covers/{cover_id}/card")
+                self.assertEqual(status, 200)
+                got = {k.lower(): v for k, v in headers}
+                self.assertIn("max-age=2592000", got.get("cache-control", ""))
+                self.assertIn("private", got.get("cache-control", ""))
+                etag = got.get("etag", "")
+                self.assertTrue(etag)
+                self.assertEqual(len(calls), 1)
+                status2, _h2, _d2 = guest.request(
+                    "GET", f"/covers/{cover_id}/card",
+                    extra_headers={"If-None-Match": etag})
+                self.assertEqual(status2, 304)
+                self.assertEqual(len(calls), 1)
+        finally:
+            self._cleanup_cover(cover_id, "site.teste")
+
+    def test_cover_recusa_sem_sessao_e_hash_desconhecido(self):
+        anon = Client()
+        status, _h, _d = anon.request("GET", "/covers/" + "0" * 40 + "/card")
+        self.assertEqual(status, 401)
+        guest = self.guest()
+        with patch.object(netguard, "get") as mock_get:
+            status, _h, _d = guest.request("GET", "/covers/" + "0" * 40 + "/card")
+            self.assertEqual(status, 404)
+            mock_get.assert_not_called()
+
+    def test_cover_singleflight_e_stale_if_error(self):
+        url = "https://covers429.teste/poster.png"
+        cover_id = server._register_cover(url, "covers429.teste")
+        calls = []
+
+        def fake_ok(u, timeout=10, headers=None, purpose="asset", max_bytes=None):
+            calls.append(u)
+            time.sleep(0.05)
+            return self._png_bytes(), {"Content-Type": "image/png"}, u
+
+        def fake_429(u, timeout=10, headers=None, purpose="asset", max_bytes=None):
+            raise urllib.error.HTTPError(u, 429, "Too Many Requests", None,
+                                         io.BytesIO(b"rate limited"))
+
+        try:
+            with patch.object(netguard, "get", side_effect=fake_ok):
+                from concurrent.futures import ThreadPoolExecutor as _Pool
+                with _Pool(max_workers=5) as pool:
+                    results = list(pool.map(lambda _i: server._fetch_cover(cover_id, "card"), range(5)))
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(all(r[0] == results[0][0] for r in results))
+            # Envelhece o meta e confirma stale-if-error apos um 429.
+            meta_path = server._cover_meta_path(cover_id)
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["fetched_at"] = 0
+            server.storage.atomic_write_json(meta_path, meta)
+            with patch.object(netguard, "get", side_effect=fake_429):
+                stale_data, _ctype, _etag = server._fetch_cover(cover_id, "card")
+            self.assertIsNotNone(server._image_signature_ext(stale_data))
+            self.assertNotEqual(server._host_cooldown_until.get("covers429.teste", 0), 0)
+        finally:
+            self._cleanup_cover(cover_id, "covers429.teste")
+
+    def test_cover_chave_muda_com_a_url(self):
+        h1 = server._register_cover("https://site.teste/covers/a.png?x=1", "site.teste")
+        h2 = server._register_cover("https://site.teste/covers/a.png?x=2", "site.teste")
+        self.assertNotEqual(h1, h2)
+        for cid in (h1, h2):
+            self._cleanup_cover(cid, "site.teste")
+
     def test_netguard_tenta_proximo_ip_apos_timeout(self):
         ips = [ipaddress.ip_address("93.184.216.34"),
                ipaddress.ip_address("93.184.216.35")]

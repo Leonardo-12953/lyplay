@@ -89,9 +89,9 @@ class ResponsividadeTests(unittest.TestCase):
     def test_hlsjs_e_carregado_antes_do_app(self):
         self.assertTrue((ROOT / "static" / "hls.min.js").is_file())
         self.assertIn('src="/hls.min.js"', HTML)
-        self.assertIn("'/app.js?v=20261228-ux'", HTML)
-        self.assertIn("'/app.compat.js?v=20261228-ux'", HTML)
-        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js?v=20261228-ux'"))
+        self.assertIn("'/app.js?v=20261230-capas'", HTML)
+        self.assertIn("'/app.compat.js?v=20261230-capas'", HTML)
+        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js?v=20261230-capas'"))
 
     def test_busca_por_temporada_e_plural_nos_dois_fronts(self):
         compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
@@ -122,6 +122,17 @@ class ResponsividadeTests(unittest.TestCase):
                        'Qualidade', 'Legenda', 'id="backPlayerBtn"',
                        'id="retryLoadBtn"'):
             self.assertIn(trecho, HTML)
+
+    def test_capas_priorizadas_e_continuar_so_na_inicio_nos_dois_fronts(self):
+        compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
+        for src in (JS, compat):
+            self.assertIn("/covers/", src)
+            self.assertIn("coverError", src)
+            self.assertIn('loading="${loading}"', src)
+            self.assertIn("idx < 12", src)
+            self.assertIn("renderContinue();", src)
+        self.assertIn("posterHtml(item, false, true)", JS)
+        self.assertIn("posterHtml(item, true)", JS)
 
     def test_build_compat_para_tv_antiga_esta_presente(self):
         compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
