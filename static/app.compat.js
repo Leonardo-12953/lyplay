@@ -350,12 +350,21 @@ function renderContinue() {
       <button class="x" title="Remover" onclick="event.stopPropagation();removeProgress('${js(key)}')">\xD7</button>
     </article>`;
   }).join("");
+  fixCachedCovers(sec);
 }
 function imgUrl(src, host = "") {
   if (!src) return "";
   let url = "/image?url=" + encodeURIComponent(src);
   if (host) url += "&host=" + encodeURIComponent(host);
   return url;
+}
+function fixCachedCovers(root) {
+  const scope = root || document;
+  scope.querySelectorAll("img[data-cover]").forEach((img) => {
+    if (!img.complete) return;
+    if (img.naturalWidth > 0) img.classList.add("loaded");
+    else coverError(img);
+  });
 }
 function coverError(img) {
   if (!img.dataset.retried) {
@@ -371,7 +380,7 @@ function posterHtml(item, big = false, prio = false) {
   if (!src) return fallback;
   const loading = prio || big ? "eager" : "lazy";
   const fetchprio = prio ? ' fetchpriority="high"' : "";
-  return `${fallback}<img src="${esc(src)}" alt="" loading="${loading}" decoding="async"${fetchprio} onload="this.classList.add('loaded')" onerror="coverError(this)">`;
+  return `${fallback}<img data-cover="1" src="${esc(src)}" alt="" loading="${loading}" decoding="async"${fetchprio} onload="this.classList.add('loaded')" onerror="coverError(this)">`;
 }
 let filterPt = store.get("filterPt", false);
 function updatePtButton() {
@@ -454,6 +463,7 @@ function renderGrid() {
       <p>${item.unavailable ? "Site indispon\xEDvel" : item.category === "movie" ? "Filme" : seasonCountText(item)}${item.year ? " \xB7 " + esc(item.year) : ""}</p>
     </article>`;
     }).join("") || emptyMsg;
+    fixCachedCovers($("#grid"));
   });
 }
 let exploreToken = 0;
@@ -888,6 +898,7 @@ function openDetail(id, preferredParam) {
       ${item.category === "movie" || usable.length < 2 ? "" : usable.map((s, idx) => `<button class="st ${s.param === resumeParam ? "active" : ""}" title="${esc(s.name)}" onclick="loadEpisodes('${js(item.id)}','${js(s.param)}',this)">${esc(s.name)}</button>`).join("")}
     </div>
     <div class="episodes" id="episodeList"><div class="muted">Carregando epis\xF3dios\u2026</div></div>`;
+    fixCachedCovers($("#detailBody"));
     $("#detail").classList.add("open");
     document.body.style.overflow = "hidden";
     const initial = resumeParam;

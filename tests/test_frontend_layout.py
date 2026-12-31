@@ -89,9 +89,9 @@ class ResponsividadeTests(unittest.TestCase):
     def test_hlsjs_e_carregado_antes_do_app(self):
         self.assertTrue((ROOT / "static" / "hls.min.js").is_file())
         self.assertIn('src="/hls.min.js"', HTML)
-        self.assertIn("'/app.js?v=20261230-capas'", HTML)
-        self.assertIn("'/app.compat.js?v=20261230-capas'", HTML)
-        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js?v=20261230-capas'"))
+        self.assertIn("'/app.js?v=20261230-capas-hover'", HTML)
+        self.assertIn("'/app.compat.js?v=20261230-capas-hover'", HTML)
+        self.assertLess(HTML.index('src="/hls.min.js"'), HTML.index("'/app.js?v=20261230-capas-hover'"))
 
     def test_busca_por_temporada_e_plural_nos_dois_fronts(self):
         compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
@@ -133,6 +133,19 @@ class ResponsividadeTests(unittest.TestCase):
             self.assertIn("renderContinue();", src)
         self.assertIn("posterHtml(item, false, true)", JS)
         self.assertIn("posterHtml(item, true)", JS)
+
+    def test_capa_visivel_sem_hover_nos_dois_fronts(self):
+        css = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r":hover[^{}]*img[^{}]*\{[^}]*opacity", css))
+        self.assertIn("position: relative; z-index: 1; opacity: 0", css)
+        self.assertIn("z-index: 0", css)
+        compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
+        for src in (JS, compat):
+            self.assertIn("fixCachedCovers", src)
+            self.assertIn("naturalWidth", src)
+            self.assertIn("img.complete", src)
+            self.assertIn('data-cover="1"', src)
+        self.assertIn("/style.css?v=20261230-capas-hover", HTML)
 
     def test_build_compat_para_tv_antiga_esta_presente(self):
         compat = (ROOT / "static" / "app.compat.js").read_text(encoding="utf-8")
